@@ -74,11 +74,12 @@ type RaftNode struct {
 	MatchIndex map[string]int // peer -> highest replicated index
 
 	// Channels & timers
-	applyCh        chan LogEntry
-	applyFunc      ApplyFunc
-	electionTimer  *time.Timer
-	heartbeatTimer *time.Ticker
-	stopCh         chan struct{}
+	applyCh         chan LogEntry
+	applyFunc       ApplyFunc
+	lastContact     time.Time
+	electionTimeout time.Duration
+	heartbeatTimer  *time.Ticker
+	stopCh          chan struct{}
 
 	// Metrics
 	ElectionsTriggered int
@@ -108,7 +109,11 @@ func NewRaftNode(id int, peers []string, applyFunc ApplyFunc) *RaftNode {
 
 // Start begins the Raft event loops.
 func (rn *RaftNode) Start() {
-	rn.resetElectionTimer()
+	rn.mu.Lock()
+	rn.electionTimeout = rn.randomElectionTimeout()
+	rn.lastContact = time.Now()
+	rn.mu.Unlock()
+
 	go rn.electionLoop()
 	go rn.applyLoop()
 	log.Printf("[Raft %d] Started as Follower, term=%d", rn.ID, rn.CurrentTerm)
@@ -117,9 +122,6 @@ func (rn *RaftNode) Start() {
 // Stop gracefully stops the Raft node.
 func (rn *RaftNode) Stop() {
 	close(rn.stopCh)
-	if rn.electionTimer != nil {
-		rn.electionTimer.Stop()
-	}
 	if rn.heartbeatTimer != nil {
 		rn.heartbeatTimer.Stop()
 	}
@@ -184,10 +186,9 @@ func (rn *RaftNode) randomElectionTimeout() time.Duration {
 }
 
 func (rn *RaftNode) resetElectionTimer() {
-	if rn.electionTimer != nil {
-		rn.electionTimer.Stop()
-	}
-	rn.electionTimer = time.NewTimer(rn.randomElectionTimeout())
+	// must be called with lock held
+	rn.lastContact = time.Now()
+	rn.electionTimeout = rn.randomElectionTimeout()
 }
 
 func (rn *RaftNode) electionLoop() {
@@ -195,8 +196,16 @@ func (rn *RaftNode) electionLoop() {
 		select {
 		case <-rn.stopCh:
 			return
-		case <-rn.electionTimer.C:
-			rn.startElection()
+		case <-time.After(50 * time.Millisecond):
+			rn.mu.Lock()
+			timeout := rn.electionTimeout
+			lastContact := rn.lastContact
+			isLeader := rn.Role == Leader
+			rn.mu.Unlock()
+
+			if !isLeader && time.Since(lastContact) >= timeout {
+				rn.startElection()
+			}
 		}
 	}
 }
@@ -204,7 +213,6 @@ func (rn *RaftNode) electionLoop() {
 func (rn *RaftNode) startElection() {
 	rn.mu.Lock()
 	if rn.Role == Leader {
-		rn.resetElectionTimer()
 		rn.mu.Unlock()
 		return
 	}
@@ -213,6 +221,7 @@ func (rn *RaftNode) startElection() {
 	rn.CurrentTerm++
 	rn.VotedFor = rn.ID
 	rn.ElectionsTriggered++
+	rn.resetElectionTimer() // Needs to be under lock
 	term := rn.CurrentTerm
 	lastLogIndex := rn.Log.LastIndex()
 	lastLogTerm := rn.Log.LastTerm()

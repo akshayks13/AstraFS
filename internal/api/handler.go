@@ -99,9 +99,9 @@ func (h *Handler) handleUpload(w http.ResponseWriter, r *http.Request) {
 	fileName := header.Filename
 	log.Printf("[API] Upload request for: %s (%d bytes)", fileName, header.Size)
 
-	// Check if file is locked by another node
-	if h.SM.IsLocked(fileName) && !h.SM.IsLockedBy(fileName, h.NodeID) {
-		http.Error(w, "File is locked by another node", http.StatusConflict)
+	// Check if file is locked
+	if h.SM.IsLocked(fileName) {
+		http.Error(w, "File is locked by another client/node", http.StatusConflict)
 		return
 	}
 
@@ -235,9 +235,9 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Check lock
-	if h.SM.IsLocked(fileName) && !h.SM.IsLockedBy(fileName, h.NodeID) {
-		http.Error(w, "File is locked by another node", http.StatusConflict)
+	// Check if file is locked
+	if h.SM.IsLocked(fileName) {
+		http.Error(w, "File is locked by another client/node", http.StatusConflict)
 		return
 	}
 
