@@ -38,22 +38,22 @@ graph TD
                 CS["Chunk Storage Engine<br/>Data Chunks (chunk.go)"]
             end
             
-            Proxy -->|Lock / Unlock| RA
-            Proxy -->|File Upload (Replicate Chunks)| TPC
-            Proxy -->|Commit Metadata / Leader Election| Raft
+            Proxy -->|"Lock / Unlock"| RA
+            Proxy -->|"File Upload (Replicate Chunks)"| TPC
+            Proxy -->|"Commit Metadata / Leader Election"| Raft
             
-            Raft ==>|Applies Log Entries| SM
-            TPC ==>|Writes Data Blocks| CS
+            Raft ==>|"Applies Log Entries"| SM
+            TPC ==>|"Writes Data Blocks"| CS
         end
         
         Peers["☁️ Other Peer Nodes in Cluster"]
         
-        Raft <-->|RPC AppendEntries / RequestVote| Peers
-        TPC <-->|Phase 1 (Prepare) / Phase 2 (Commit)| Peers
-        RA <-->|Request / Reply / Defer| Peers
+        Raft <-->|"RPC AppendEntries / RequestVote"| Peers
+        TPC <-->|"Phase 1 (Prepare) / Phase 2 (Commit)"| Peers
+        RA <-->|"Request / Reply / Defer"| Peers
     end
     
-    Client -->|HTTP GET/POST/PUT/DELETE| API
+    Client -->|"HTTP GET/POST/PUT/DELETE"| API
     
     classDef default fill:#f9f9f9,stroke:#333,stroke-width:1px
     classDef primary fill:#e3f2fd,stroke:#1565c0,stroke-width:2px,color:#000
