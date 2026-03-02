@@ -1,0 +1,28 @@
+# Binaries
+astrafs
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Data directories (chunk storage per node)
+data/node*/
+data/chunks/
+data/tmp/
+/tmp/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Go
+vendor/
+*.test
+*.out

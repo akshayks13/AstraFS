@@ -142,3 +142,44 @@ func (cs *ChunkStore) StoreChunkDirect(chunkID string, data []byte) error {
 	path := filepath.Join(cs.DataDir, "chunks", chunkID)
 	return os.WriteFile(path, data, 0644)
 }
+
+// ChunkOnDisk represents a chunk stored on this node's disk.
+type ChunkOnDisk struct {
+	ChunkID string `json:"chunkId"`
+	Size    int64  `json:"size"`
+}
+
+// ListChunks returns all chunks stored on this node with their sizes.
+func (cs *ChunkStore) ListChunks() ([]ChunkOnDisk, error) {
+	chunksDir := filepath.Join(cs.DataDir, "chunks")
+	entries, err := os.ReadDir(chunksDir)
+	if err != nil {
+		return nil, fmt.Errorf("read chunks dir: %w", err)
+	}
+
+	result := make([]ChunkOnDisk, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		result = append(result, ChunkOnDisk{
+			ChunkID: entry.Name(),
+			Size:    info.Size(),
+		})
+	}
+	return result, nil
+}
+
+// GetChunkSize returns the size of a chunk in bytes.
+func (cs *ChunkStore) GetChunkSize(chunkID string) (int64, error) {
+	path := filepath.Join(cs.DataDir, "chunks", chunkID)
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0, err
+	}
+	return info.Size(), nil
+}

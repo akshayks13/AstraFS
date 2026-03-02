@@ -2,25 +2,80 @@
 
 **A Raft-Coordinated, Transaction-Safe Distributed File Storage System in Go**
 
-AstraFS is a multi-machine distributed file storage system demonstrating advanced distributed systems principles:
+AstraFS is a distributed file storage system demonstrating advanced distributed systems principles:
 
 - **Raft Consensus** — Leader election, log replication, and metadata consistency
 - **Ricart–Agrawala** — Distributed mutual exclusion for concurrent write prevention
 - **Wait-For Graph** — Deadlock detection via DFS cycle detection
 - **Two-Phase Commit (2PC)** — Atomic chunk replication across nodes
 - **Chunk Storage** — Files split into fixed-size chunks with configurable replication
+- **Leader Auto-Forwarding** — Any node accepts requests; writes are transparently forwarded to the leader
 
 > For detailed algorithm explanations, see [docs/ALGORITHMS.md](docs/ALGORITHMS.md)
 
 ---
 
-## How Networking Works
+## Architecture Overview
 
-AstraFS nodes communicate over **HTTP** on the local network. If all 3 machines are connected to the **same WiFi** or LAN, they can talk to each other using their IP addresses.
+### Metadata vs. Chunk Storage
 
-### Step 1: Find Your IP Address
+AstraFS separates **metadata** from **chunk data**:
 
-On each machine, run:
+| Layer | What | Where | Consistency |
+|-------|------|-------|-------------|
+| **Metadata** | File names, chunk IDs, chunk locations, locks | Replicated to **all nodes** via Raft log | Strong (Raft consensus) |
+| **Chunk Data** | Actual file content (split into fixed-size chunks) | Stored on **configurable replicas** (default 3) | Replicated via 2PC |
+
+**Key point:** Every node has a full copy of metadata. When you query `/files` or `/status`, any node can answer. Write operations (upload, delete, edit) are forwarded to the leader automatically.
+
+### How Chunking Works
+
+When you upload a file, AstraFS splits it into **fixed-size chunks** (default 1MB each):
+
+```
+┌──────────────────────────────────────────────────────────┐
+│  report.pdf (3.2 MB)                                     │
+└──────────────────────────────────────────────────────────┘
+                         │  Split by chunk size (1MB)
+                         ▼
+  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────┐
+  │ Chunk 0  │  │ Chunk 1  │  │ Chunk 2  │  │ Chunk 3  │
+  │  1.0 MB  │  │  1.0 MB  │  │  1.0 MB  │  │  0.2 MB  │
+  │ a1b2c3.. │  │ d4e5f6.. │  │ 78901a.. │  │ bc23de.. │
+  └──────────┘  └──────────┘  └──────────┘  └──────────┘
+                         │  Replicate to all nodes (2PC)
+                         ▼
+  Node 1: [chunk0, chunk1, chunk2, chunk3]  ← full copy
+  Node 2: [chunk0, chunk1, chunk2, chunk3]  ← full copy
+  Node 3: [chunk0, chunk1, chunk2, chunk3]  ← full copy
+```
+
+**Key details:**
+- **Chunk size** = `--chunk-size` flag (default 1MB). A 1GB file = 1024 chunks.
+- **Chunk ID** = SHA-256 hash of `fileName + chunkIndex` (deterministic).
+- **Replication** = each chunk is copied to up to `--replication-factor` nodes (default 3 = all nodes).
+- **Chunks are NOT distributed** — they are **replicated**. Every node holds a full copy. This maximizes fault tolerance but uses more storage.
+- **Chunks are stored on disk** as raw files at `<data-dir>/chunks/<chunkID>`.
+
+**Where to see chunks:**
+```bash
+ls -la ./data/node1/chunks/    # Chunks on node 1
+ls -la ./data/node2/chunks/    # Chunks on node 2
+cat ./data/node1/chunks/<id>   # View raw chunk content
+curl "http://localhost:8001/chunks?format=text"  # Pretty view via API
+```
+
+### Dynamic Cluster Size
+
+AstraFS is **not limited to 3 nodes**. You can run any number of nodes — just pass all peer addresses via `--peers`. For Raft leader election to work, you need an **odd number of nodes** (3, 5, 7, ...) to avoid split-brain.
+
+---
+
+## Networking
+
+Nodes communicate over **HTTP** on the local network. All machines must be on the **same network** (same WiFi/LAN).
+
+### Find Your IP Address
 
 ```bash
 # macOS
@@ -30,122 +85,262 @@ ipconfig getifaddr en0
 hostname -I | awk '{print $1}'
 ```
 
-This gives you your machine's LAN IP (e.g., `192.168.1.10`).
+### Verify Connectivity
 
-### Step 2: Make Sure Machines Can Reach Each Other
-
-From Machine 1, test connectivity:
 ```bash
-ping 192.168.1.20   # Machine 2's IP
-ping 192.168.1.30   # Machine 3's IP
+ping 192.168.1.20
 ```
 
-### Step 3: Make Sure Port 8000 Is Open
-
-On macOS, the port is open by default. On Linux, you may need:
+On Linux, ensure the port is open:
 ```bash
 sudo ufw allow 8000
 ```
 
-That's it — **same WiFi = same network = nodes can communicate**.
-
 ---
 
-## Running the System (Terminal Commands)
+## Quick Start
 
 ### Build
-
-On **each machine**, clone/copy the project and build:
 
 ```bash
 cd AstraFS
 go build -o astrafs ./cmd/node/main.go
 ```
 
-### Start the Cluster
+### Start a Cluster
 
-Suppose your 3 machines have these IPs:
-- Machine 1: `192.168.1.10`
-- Machine 2: `192.168.1.20`
-- Machine 3: `192.168.1.30`
+You can use **any number of nodes**. Each node needs a unique ID and a list of all other peers.
 
-**On Machine 1's terminal:**
+**3-node example (3 machines):**
+
 ```bash
-./astrafs --id=1 --port=8000 --peers=192.168.1.20:8000,192.168.1.30:8000 --data-dir=./data
+# Machine 1 (192.168.1.10)
+./astrafs --id=1 --port=8000 --peers=192.168.1.20:8000,192.168.1.30:8000
+
+# Machine 2 (192.168.1.20)
+./astrafs --id=2 --port=8000 --peers=192.168.1.10:8000,192.168.1.30:8000
+
+# Machine 3 (192.168.1.30)
+./astrafs --id=3 --port=8000 --peers=192.168.1.10:8000,192.168.1.20:8000
 ```
 
-**On Machine 2's terminal:**
+**Local testing (single machine — simplest way):**
+
 ```bash
-./astrafs --id=2 --port=8000 --peers=192.168.1.10:8000,192.168.1.30:8000 --data-dir=./data
+# Terminal 1
+./scripts/start.sh 1
+
+# Terminal 2
+./scripts/start.sh 2
+
+# Terminal 3
+./scripts/start.sh 3
 ```
 
-**On Machine 3's terminal:**
+This auto-configures ports (8001-8003) and stores data in `./data/node1/`, `./data/node2/`, `./data/node3/` inside the project so you can see the chunks.
+
+**Or manually:**
+
 ```bash
-./astrafs --id=3 --port=8000 --peers=192.168.1.10:8000,192.168.1.20:8000 --data-dir=./data
+./astrafs --id=1 --port=8001 --peers=localhost:8002,localhost:8003 --data-dir=./data/node1
+./astrafs --id=2 --port=8002 --peers=localhost:8001,localhost:8003 --data-dir=./data/node2
+./astrafs --id=3 --port=8003 --peers=localhost:8001,localhost:8002 --data-dir=./data/node3
 ```
 
-Wait ~5 seconds — one node will become the **leader**.
+Wait ~5 seconds for leader election. Use `/status` on any node to check.
 
 ---
 
-### Test Commands (Run from Any Machine)
+## Interactive CLI
 
-Replace `LEADER_IP` with the IP of whichever node became leader.
+AstraFS comes with a menu-driven CLI — no need to remember curl commands:
 
-**Check cluster status (run on each node):**
 ```bash
-curl http://192.168.1.10:8000/status
-curl http://192.168.1.20:8000/status
-curl http://192.168.1.30:8000/status
+# Build the CLI
+go build -o astrafs-cli ./cmd/cli/main.go
+
+# Run (defaults to localhost:8001)
+./astrafs-cli
+
+# Connect to a different node
+./astrafs-cli localhost:8002
 ```
 
-Look for `"role": "leader"` — that's your leader node.
-
-**Upload a file (must go to leader):**
-```bash
-curl -X POST -F "file=@myfile.txt" http://LEADER_IP:8000/upload
+The CLI presents an interactive menu:
+```
+  ┌─── File Operations ──────────────────────────────┐
+  │  1  Upload a file          8  Lock a file         │
+  │  2  List all files         9  Unlock a file       │
+  │  3  Download a file                               │
+  │  4  View file content                             │
+  │  5  Edit a file                                   │
+  │  6  File info (metadata)                          │
+  │  7  Delete a file                                 │
+  ├─── Cluster Inspection ─────────────────────────-──┤
+  │  10  Node status           14  Health check       │
+  │  11  View metadata         15  Switch node        │
+  │  12  View chunks                                  │
+  │  13  Raft consensus log                           │
+  ├─────────────────────────────────────────────────-─┤
+  │  0   Exit                                         │
+  └──────────────────────────────────────────────────-┘
 ```
 
-**List all files:**
+Built with pure Go standard library — **no external CLI packages needed**.
+
+---
+
+### What Happens When Nodes Fail?
+
+**Leader goes down (1 node fails):**
+1. Followers detect missing heartbeats (~2-3 seconds)
+2. A follower starts a new election
+3. With 2/3 alive, it wins the election and becomes the new leader
+4. Cluster continues operating normally
+
+**2 nodes go down (only 1 alive):**
+1. The remaining node starts elections but **cannot win** (needs 2/3 majority)
+2. No new writes can be accepted
+3. Previously stored data is still readable from local state
+
+### What Happens When Nodes Come Back?
+
+**Metadata (via Raft):** Automatically synced. The leader sends all missing log entries to the recovered node via `AppendEntries`. The node replays them and catches up fully.
+
+**Chunks (on disk):** Only chunks that were replicated BEFORE the node went down exist on it. Any files uploaded while the node was offline will NOT have chunks on the recovered node. The file is still downloadable because the system fetches chunks from any node that has them.
+
+---
+
+## API Reference
+
+> **All commands can be run against ANY node in the cluster.** Write operations are automatically forwarded to the leader. You do NOT need to know which node is the leader.
+
+> **Pretty output:** Add `?format=text` to any GET endpoint for human-readable formatted output instead of JSON.
+
+Replace `NODE_IP` with any node's IP address (your own machine works fine).
+
+### Check Cluster Status
+
 ```bash
-curl http://LEADER_IP:8000/files
+# JSON output (default)
+curl http://NODE_IP:8000/status
+
+# Pretty text output
+curl "http://NODE_IP:8000/status?format=text"
 ```
 
-**Download a file:**
+Returns node role, leader info, file count, lock count, and metrics.
+
+### Health Check
+
 ```bash
-curl http://LEADER_IP:8000/download/myfile.txt -o downloaded_file.txt
+curl http://NODE_IP:8000/health
 ```
 
-**Lock a file (prevent others from writing):**
+Simple health check for monitoring.
+
+### Upload a File
+
 ```bash
-curl -X POST http://LEADER_IP:8000/lock/myfile.txt
+curl -X POST -F "file=@myfile.txt" http://NODE_IP:8000/upload
 ```
 
-**Unlock a file:**
+> **Re-uploading:** If you upload a file with the same name, the old chunks are cleaned up and replaced. The `createdAt` timestamp is preserved, `updatedAt` is refreshed.
+
+### List All Files
+
 ```bash
-curl -X POST http://LEADER_IP:8000/unlock/myfile.txt
+# JSON output
+curl http://NODE_IP:8000/files
+
+# Pretty table output
+curl "http://NODE_IP:8000/files?format=text"
 ```
 
-**Delete a file:**
+Returns all files with name, size, chunk count, timestamps, and lock status.
+
+### Download a File
+
 ```bash
-curl -X DELETE http://LEADER_IP:8000/delete/myfile.txt
+curl http://NODE_IP:8000/download/myfile.txt -o downloaded.txt
 ```
 
-**View metrics:**
+### View File Content (Inline)
+
 ```bash
-curl http://LEADER_IP:8000/metrics
+curl http://NODE_IP:8000/file/myfile.txt
+curl "http://NODE_IP:8000/file/myfile.txt?format=text"  # plain text
 ```
 
-### Test Leader Failover
+Returns the file content as a JSON response (useful for text files).
 
-1. Kill the leader node (Ctrl+C on that terminal)
-2. Wait 3–5 seconds
-3. Check status on remaining nodes:
+### View File Info (Metadata)
+
 ```bash
-curl http://192.168.1.20:8000/status
-curl http://192.168.1.30:8000/status
+curl http://NODE_IP:8000/file/myfile.txt/info
+curl "http://NODE_IP:8000/file/myfile.txt/info?format=text"  # formatted
 ```
-One of them will now report `"role": "leader"`.
+
+Returns detailed metadata: size, chunk IDs, chunk locations, lock status, timestamps.
+
+### View Chunks on a Node
+
+```bash
+# See all chunks stored on this specific node
+curl "http://NODE_IP:8000/chunks?format=text"
+```
+
+Shows each chunk's ID, size, which file it belongs to, and where replicas are located. Useful for understanding how files are split and distributed across the cluster.
+
+### Edit a File
+
+```bash
+curl -X PUT -d "new file content here" http://NODE_IP:8000/file/myfile.txt
+```
+
+Replaces the file content. The file must already exist (use upload to create new files).
+
+### Lock a File
+
+```bash
+curl -X POST http://NODE_IP:8000/lock/myfile.txt
+```
+
+Acquires a distributed lock using Ricart–Agrawala. Prevents other nodes from modifying the file.
+
+### Unlock a File
+
+```bash
+curl -X POST http://NODE_IP:8000/unlock/myfile.txt
+```
+
+### Delete a File
+
+```bash
+curl -X DELETE http://NODE_IP:8000/delete/myfile.txt
+```
+
+### View Metrics
+
+```bash
+curl http://NODE_IP:8000/metrics
+```
+
+### View Replicated Metadata
+
+```bash
+curl "http://NODE_IP:8000/metadata?format=text"
+```
+
+Shows all file metadata and locks replicated across the cluster via Raft. This data is **identical on every node**.
+
+### View Raft Consensus Log
+
+```bash
+curl "http://NODE_IP:8000/raft/log?format=text"
+```
+
+Shows every command that was replicated through the Raft consensus protocol — including the term, commit status, and human-readable summaries like `PUT_FILE hello.txt (24 B, 1 chunks)`.
 
 ---
 
@@ -154,6 +349,7 @@ One of them will now report `"role": "leader"`.
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--id` | *required* | Unique node ID (positive integer) |
+| `--host` | `0.0.0.0` | Host/IP to bind to |
 | `--port` | `8000` | HTTP listen port |
 | `--peers` | *required* | Comma-separated peer addresses (`host:port`) |
 | `--data-dir` | `./data` | Directory for chunk storage |
@@ -173,18 +369,24 @@ DS_Project/
 │   │   ├── raft.go            # Core (election, replication, heartbeats)
 │   │   ├── log.go             # Log entry management
 │   │   └── rpc.go             # RPC message types
-│   ├── statemachine/          # Replicated state machine
+│   ├── statemachine/          # Replicated state machine (metadata)
 │   ├── lock/lock.go           # Ricart–Agrawala lock coordinator
 │   ├── deadlock/deadlock.go   # Wait-For Graph deadlock detector
 │   ├── transaction/twophase.go # 2PC transaction coordinator
 │   ├── storage/chunk.go       # Chunk storage engine
-│   ├── api/handler.go         # HTTP API handlers
+│   ├── api/handler.go         # HTTP API handlers + leader proxy
 │   └── monitor/monitor.go     # Metrics & monitoring
 ├── docs/
 │   └── ALGORITHMS.md          # Detailed algorithm documentation
 ├── scripts/
-│   └── start.sh               # Helper start script
+│   ├── start.sh               # Node launcher (auto-config for local testing)
+│   └── cli.sh                 # CLI tool (no curl needed)
+├── data/                      # Chunk storage (created at runtime)
+│   ├── node1/chunks/          # Chunks on node 1
+│   ├── node2/chunks/          # Chunks on node 2
+│   └── node3/chunks/          # Chunks on node 3
 ├── go.mod
+├── .gitignore
 └── README.md
 ```
 
@@ -197,6 +399,7 @@ DS_Project/
 | Leader Election         | Raft                    | `internal/raft/raft.go`         |
 | Consensus               | Raft                    | `internal/raft/raft.go`         |
 | Log Replication         | Raft                    | `internal/raft/raft.go`         |
+| Leader Forwarding       | HTTP Reverse Proxy      | `internal/api/handler.go`       |
 | Mutual Exclusion        | Ricart–Agrawala         | `internal/lock/lock.go`         |
 | Deadlock Detection      | Wait-For Graph + DFS    | `internal/deadlock/deadlock.go` |
 | Distributed Transaction | Two-Phase Commit        | `internal/transaction/twophase.go` |

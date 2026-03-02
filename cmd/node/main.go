@@ -28,7 +28,8 @@ func main() {
 	}
 
 	log.Printf("=== AstraFS Node %d ===", cfg.ID)
-	log.Printf("Port: %d", cfg.Port)
+	log.Printf("Listen: %s", cfg.ListenAddr())
+	log.Printf("Advertise: %s", cfg.AdvertiseAddr())
 	log.Printf("Peers: %v", cfg.Peers)
 	log.Printf("Data dir: %s", cfg.DataDir)
 	log.Printf("Chunk size: %d bytes", cfg.ChunkSize)
@@ -44,7 +45,7 @@ func main() {
 	sm := statemachine.NewStateMachine()
 
 	// Initialize Raft with callback to apply committed entries to state machine
-	raftNode := raft.NewRaftNode(cfg.ID, cfg.Peers, func(entry raft.LogEntry) {
+	raftNode := raft.NewRaftNode(cfg.ID, cfg.Peers, cfg.AdvertiseAddr(), func(entry raft.LogEntry) {
 		sm.Apply(entry.Command)
 	})
 
@@ -66,7 +67,7 @@ func main() {
 	// Build API handler
 	handler := &api.Handler{
 		NodeID:     cfg.ID,
-		Addr:       fmt.Sprintf(":%d", cfg.Port),
+		Addr:       cfg.AdvertiseAddr(),
 		Peers:      cfg.Peers,
 		Raft:       raftNode,
 		SM:         sm,
@@ -87,18 +88,27 @@ func main() {
 	deadlockDetector.StartPeriodicDetection(2 * time.Second)
 
 	// Start HTTP server
-	addr := cfg.SelfAddr()
+	listenAddr := cfg.ListenAddr()
 	server := &http.Server{
-		Addr:    addr,
+		Addr:    listenAddr,
 		Handler: router,
 	}
 
 	go func() {
-		log.Printf("[Main] HTTP server listening on %s", addr)
+		log.Printf("[Main] HTTP server listening on %s", listenAddr)
 		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("HTTP server error: %v", err)
 		}
 	}()
+
+	// Print helpful usage info
+	fmt.Println()
+	fmt.Printf("  Upload:   curl -X POST -F 'file=@myfile.txt' http://%s/upload\n", cfg.AdvertiseAddr())
+	fmt.Printf("  Files:    curl http://%s/files\n", cfg.AdvertiseAddr())
+	fmt.Printf("  Download: curl http://%s/download/myfile.txt -o myfile.txt\n", cfg.AdvertiseAddr())
+	fmt.Printf("  Status:   curl http://%s/status\n", cfg.AdvertiseAddr())
+	fmt.Printf("  Health:   curl http://%s/health\n", cfg.AdvertiseAddr())
+	fmt.Println()
 
 	// Wait for interrupt signal
 	sigCh := make(chan os.Signal, 1)

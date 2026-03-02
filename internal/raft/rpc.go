@@ -18,6 +18,7 @@ type RequestVoteReply struct {
 type AppendEntriesArgs struct {
 	Term         int        `json:"term"`
 	LeaderID     int        `json:"leaderId"`
+	LeaderAddr   string     `json:"leaderAddr"`
 	PrevLogIndex int        `json:"prevLogIndex"`
 	PrevLogTerm  int        `json:"prevLogTerm"`
 	Entries      []LogEntry `json:"entries"`

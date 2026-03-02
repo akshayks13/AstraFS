@@ -1,26 +1,50 @@
 #!/bin/bash
 # =============================================================================
-# AstraFS Multi-Machine Deployment Script
+# AstraFS Local Cluster Helper
 # =============================================================================
+# Starts a 3-node cluster on a single machine for testing/demo.
+#
 # Usage:
-#   Run this script on EACH of the 3 machines with the appropriate NODE_ID.
+#   ./scripts/start.sh <node_id>
 #
-#   Machine 1: ./scripts/start.sh 1 8000 <IP2>:8000,<IP3>:8000
-#   Machine 2: ./scripts/start.sh 2 8000 <IP1>:8000,<IP3>:8000
-#   Machine 3: ./scripts/start.sh 3 8000 <IP1>:8000,<IP2>:8000
+# Examples:
+#   Terminal 1: ./scripts/start.sh 1
+#   Terminal 2: ./scripts/start.sh 2
+#   Terminal 3: ./scripts/start.sh 3
 #
-# Example with real IPs:
-#   Machine 1 (192.168.1.10): ./scripts/start.sh 1 8000 192.168.1.20:8000,192.168.1.30:8000
-#   Machine 2 (192.168.1.20): ./scripts/start.sh 2 8000 192.168.1.10:8000,192.168.1.30:8000
-#   Machine 3 (192.168.1.30): ./scripts/start.sh 3 8000 192.168.1.10:8000,192.168.1.20:8000
+# Multi-machine (each machine runs one node):
+#   Machine 1: ./scripts/start.sh 1 8000 192.168.1.20:8000,192.168.1.30:8000
+#   Machine 2: ./scripts/start.sh 2 8000 192.168.1.10:8000,192.168.1.30:8000
+#   Machine 3: ./scripts/start.sh 3 8000 192.168.1.10:8000,192.168.1.20:8000
 # =============================================================================
 
 set -e
 
-NODE_ID=${1:?"Usage: $0 <node_id> <port> <peers>"}
-PORT=${2:-8000}
-PEERS=${3:?"Provide comma-separated peer addresses (e.g., 192.168.1.20:8000,192.168.1.30:8000)"}
-DATA_DIR=${4:-"/tmp/astrafs-node-${NODE_ID}"}
+NODE_ID=${1:?"Usage: $0 <node_id> [port] [peers] [data_dir]"}
+
+# Default to 3-node local cluster
+case $NODE_ID in
+    1)
+        PORT=${2:-8001}
+        PEERS=${3:-"localhost:8002,localhost:8003"}
+        DATA_DIR=${4:-"./data/node1"}
+        ;;
+    2)
+        PORT=${2:-8002}
+        PEERS=${3:-"localhost:8001,localhost:8003"}
+        DATA_DIR=${4:-"./data/node2"}
+        ;;
+    3)
+        PORT=${2:-8003}
+        PEERS=${3:-"localhost:8001,localhost:8002"}
+        DATA_DIR=${4:-"./data/node3"}
+        ;;
+    *)
+        PORT=${2:-8000}
+        PEERS=${3:?"Provide comma-separated peer addresses for node ID > 3"}
+        DATA_DIR=${4:-"./data/node${NODE_ID}"}
+        ;;
+esac
 
 echo "============================================"
 echo "  AstraFS Node ${NODE_ID}"

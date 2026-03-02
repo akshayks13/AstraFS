@@ -6,29 +6,64 @@ This document explains **each distributed algorithm** used in AstraFS, **why it 
 
 ## Architecture Overview
 
+```mermaid
+graph TD
+    Client["💻 Client Request<br/>(Upload/Download/Lock)"] 
+    
+    subgraph Cluster["AstraFS Distributed Cluster"]
+        subgraph Node["Inside an AstraFS Node"]
+            
+            subgraph NW["🌐 API Interface"]
+                API["HTTP API Handler<br/>(handler.go)"]
+                Proxy["Leader Reverse Proxy<br/>Auto-forwards to Leader"]
+                API --> Proxy
+            end
+            
+            subgraph Sync["🚦 Concurrency Control"]
+                direction LR
+                RA["Ricart-Agrawala Mutual Exclusion<br/>(lock.go)"]
+                WFG["Wait-For Graph Deadlock Detection<br/>(deadlock.go)"]
+                RA -.->|Monitored by| WFG
+            end
+            
+            subgraph Protocol["⚙️ Distributed Protocols"]
+                direction LR
+                TPC["Two-Phase Commit (2PC)<br/>(twophase.go)"]
+                Raft["Raft Consensus Engine<br/>(raft.go)"]
+            end
+            
+            subgraph Storage["💾 Storage Layer"]
+                direction LR
+                SM["Replicated State Machine<br/>Metadata (statemachine.go)"]
+                CS["Chunk Storage Engine<br/>Data Chunks (chunk.go)"]
+            end
+            
+            Proxy -->|Lock / Unlock| RA
+            Proxy -->|File Upload (Replicate Chunks)| TPC
+            Proxy -->|Commit Metadata / Leader Election| Raft
+            
+            Raft ==>|Applies Log Entries| SM
+            TPC ==>|Writes Data Blocks| CS
+        end
+        
+        Peers["☁️ Other Peer Nodes in Cluster"]
+        
+        Raft <-->|RPC AppendEntries / RequestVote| Peers
+        TPC <-->|Phase 1 (Prepare) / Phase 2 (Commit)| Peers
+        RA <-->|Request / Reply / Defer| Peers
+    end
+    
+    Client -->|HTTP GET/POST/PUT/DELETE| API
+    
+    classDef default fill:#f9f9f9,stroke:#333,stroke-width:1px
+    classDef primary fill:#e3f2fd,stroke:#1565c0,stroke-width:2px,color:#000
+    classDef accent fill:#fff3e0,stroke:#e65100,stroke-width:2px,color:#000
+    classDef storage fill:#e8f5e9,stroke:#2e7d32,stroke-width:2px,color:#000
+    
+    class API,Proxy,Raft,TPC,RA,WFG primary
+    class SM,CS storage
+    class Client,Peers accent
 ```
-Client Request
-     │
-     ▼
-┌─────────────────────────────────────────────────────┐
-│                   AstraFS Node                       │
-│                                                      │
-│  ┌──────────┐    ┌────────────┐    ┌──────────────┐ │
-│  │   Raft    │───▶│  State     │◀───│  HTTP API    │ │
-│  │ Consensus │    │  Machine   │    │  Layer       │ │
-│  └──────────┘    └────────────┘    └──────┬───────┘ │
-│                                           │         │
-│  ┌──────────┐    ┌────────────┐    ┌──────▼───────┐ │
-│  │ Deadlock  │    │  Ricart-   │    │  Two-Phase   │ │
-│  │ Detector  │    │  Agrawala  │    │  Commit      │ │
-│  └──────────┘    └────────────┘    └──────────────┘ │
-│                                                      │
-│  ┌──────────────────────────────────────────────────┐│
-│  │              Chunk Storage Engine                 ││
-│  └──────────────────────────────────────────────────┘│
-└─────────────────────────────────────────────────────┘
-```
-
 ---
 
 ## 1. Raft Consensus Algorithm

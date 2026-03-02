@@ -30,6 +30,8 @@ type FileMeta struct {
 	ChunkIDs  []string            `json:"chunkIds"`
 	ChunkLocs map[string][]string `json:"chunkLocs"` // chunkID -> list of peer addresses holding it
 	Size      int64               `json:"size"`
+	CreatedAt int64               `json:"createdAt"` // unix timestamp
+	UpdatedAt int64               `json:"updatedAt"` // unix timestamp
 }
 
 // LockInfo represents a file lock.

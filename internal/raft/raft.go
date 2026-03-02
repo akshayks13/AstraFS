@@ -55,8 +55,9 @@ type RaftNode struct {
 	mu sync.Mutex
 
 	// Identity
-	ID    int
-	Peers []string // "host:port" of peers
+	ID       int
+	Peers    []string // "host:port" of peers
+	SelfAddr string   // this node's advertised address
 
 	// Persistent state
 	CurrentTerm int
@@ -67,7 +68,8 @@ type RaftNode struct {
 	Role        Role
 	CommitIndex int
 	LastApplied int
-	LeaderID    int // ID of current known leader, -1 if unknown
+	LeaderID    int    // ID of current known leader, -1 if unknown
+	LeaderAddr  string // address of current leader (learned from AppendEntries)
 
 	// Leader-only volatile state
 	NextIndex  map[string]int // peer -> next log index to send
@@ -86,11 +88,12 @@ type RaftNode struct {
 	EntriesCommitted   int
 }
 
-// NewRaftNode creates a new Raft node.
-func NewRaftNode(id int, peers []string, applyFunc ApplyFunc) *RaftNode {
+// NewRaftNode creates a new Raft node. selfAddr is this node's "host:port" for peers to reach it.
+func NewRaftNode(id int, peers []string, selfAddr string, applyFunc ApplyFunc) *RaftNode {
 	rn := &RaftNode{
 		ID:          id,
 		Peers:       peers,
+		SelfAddr:    selfAddr,
 		CurrentTerm: 0,
 		VotedFor:    -1,
 		Log:         NewLog(),
@@ -141,11 +144,38 @@ func (rn *RaftNode) GetLeaderID() int {
 	return rn.LeaderID
 }
 
+// GetLeaderAddr returns the network address of the current leader.
+// Returns empty string if no leader is known or if this node is the leader.
+func (rn *RaftNode) GetLeaderAddr() string {
+	rn.mu.Lock()
+	defer rn.mu.Unlock()
+	if rn.Role == Leader {
+		return "" // we are the leader
+	}
+	return rn.LeaderAddr
+}
+
 // GetTerm returns the current term.
 func (rn *RaftNode) GetTerm() int {
 	rn.mu.Lock()
 	defer rn.mu.Unlock()
 	return rn.CurrentTerm
+}
+
+// GetLogEntries returns a copy of all Raft log entries.
+func (rn *RaftNode) GetLogEntries() []LogEntry {
+	rn.mu.Lock()
+	defer rn.mu.Unlock()
+	result := make([]LogEntry, len(rn.Log.Entries))
+	copy(result, rn.Log.Entries)
+	return result
+}
+
+// GetCommitIndex returns the current commit index.
+func (rn *RaftNode) GetCommitIndex() int {
+	rn.mu.Lock()
+	defer rn.mu.Unlock()
+	return rn.CommitIndex
 }
 
 // IsLeader returns true if this node is the leader.
@@ -371,6 +401,7 @@ func (rn *RaftNode) replicateTo(peer string) {
 	args := AppendEntriesArgs{
 		Term:         rn.CurrentTerm,
 		LeaderID:     rn.ID,
+		LeaderAddr:   rn.SelfAddr,
 		PrevLogIndex: prevLogIndex,
 		PrevLogTerm:  prevLogTerm,
 		Entries:      entries,
@@ -511,6 +542,9 @@ func (rn *RaftNode) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesRep
 			rn.Role = Follower
 		}
 		rn.LeaderID = args.LeaderID
+		// Learn the leader's address from the peer list
+		// The leader sends AppendEntries, so the sender is the leader
+		rn.LeaderAddr = args.LeaderAddr
 	}
 
 	rn.resetElectionTimer()
