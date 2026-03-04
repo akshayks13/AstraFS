@@ -1,6 +1,18 @@
-# AstraFS
+<p align="center">
+  <img src="docs/images/logo.png" alt="AstraFS Logo" width="280">
+</p>
 
-**A Raft-Coordinated, Transaction-Safe Distributed File Storage System in Go**
+<h3 align="center">A Raft-Coordinated, Transaction-Safe Distributed File Storage System in Go</h3>
+
+<p align="center">
+  <a href="#quick-start">Quick Start</a> •
+  <a href="#architecture-overview">Architecture</a> •
+  <a href="#distributed-algorithms">Algorithms</a> •
+  <a href="#api-reference">API</a> •
+  <a href="#interactive-cli">CLI</a>
+</p>
+
+---
 
 AstraFS is a distributed file storage system demonstrating advanced distributed systems principles:
 
@@ -17,6 +29,10 @@ AstraFS is a distributed file storage system demonstrating advanced distributed 
 
 ## Architecture Overview
 
+<p align="center">
+  <img src="docs/images/architecture.png" alt="AstraFS Architecture" width="600">
+</p>
+
 ### Metadata vs. Chunk Storage
 
 AstraFS separates **metadata** from **chunk data**:
@@ -29,6 +45,10 @@ AstraFS separates **metadata** from **chunk data**:
 **Key point:** Every node has a full copy of metadata. When you query `/files` or `/status`, any node can answer. Write operations (upload, delete, edit) are forwarded to the leader automatically.
 
 ### How Chunking Works
+
+<p align="center">
+  <img src="docs/images/chunking.png" alt="File Chunking and Replication" width="550">
+</p>
 
 When you upload a file, AstraFS splits it into **fixed-size chunks** (default 1MB each):
 
@@ -344,6 +364,56 @@ Shows every command that was replicated through the Raft consensus protocol — 
 
 ---
 
+## Distributed Algorithms
+
+AstraFS relies on four core distributed algorithms working in concert:
+
+### Raft Consensus
+
+<p align="center">
+  <img src="docs/images/raft.png" alt="Raft Consensus Algorithm" width="550">
+</p>
+
+Raft handles **leader election**, **log replication**, and **heartbeats**. All metadata writes go through the elected leader and are committed once a majority of nodes acknowledge. If the leader crashes, a new election completes in under 1 second.
+
+### Ricart–Agrawala Mutual Exclusion
+
+<p align="center">
+  <img src="docs/images/ricart_agrawala.png" alt="Ricart-Agrawala Algorithm" width="550">
+</p>
+
+Before modifying a file, a node must acquire a **distributed lock** by requesting permission from all peers. Lamport logical clocks ensure fair, first-come-first-served ordering — no starvation, no single lock server bottleneck.
+
+### Wait-For Graph Deadlock Detection
+
+<p align="center">
+  <img src="docs/images/waitfor_graph.png" alt="Wait-For Graph Deadlock Detection" width="550">
+</p>
+
+The leader maintains a **Wait-For Graph** and runs **DFS cycle detection** every 2 seconds. If a circular dependency is found (deadlock), the youngest transaction is aborted to release locks.
+
+### Two-Phase Commit (2PC)
+
+<p align="center">
+  <img src="docs/images/two_phase_commit.png" alt="Two-Phase Commit Protocol" width="550">
+</p>
+
+2PC ensures **atomic chunk replication** — either all nodes store the chunk, or none do. Phase 1 (Prepare) collects votes; Phase 2 (Commit/Abort) finalises based on unanimous agreement.
+
+### How They Work Together
+
+<p align="center">
+  <img src="docs/images/combined_workflow.png" alt="Combined Upload Workflow" width="500">
+</p>
+
+### Fault Tolerance & Recovery
+
+<p align="center">
+  <img src="docs/images/fault_tolerance.png" alt="Fault Tolerance Scenarios" width="600">
+</p>
+
+---
+
 ## CLI Flags
 
 | Flag | Default | Description |
@@ -376,11 +446,21 @@ DS_Project/
 │   ├── storage/chunk.go       # Chunk storage engine
 │   ├── api/handler.go         # HTTP API handlers + leader proxy
 │   └── monitor/monitor.go     # Metrics & monitoring
-├── docs/
-│   └── ALGORITHMS.md          # Detailed algorithm documentation
 ├── scripts/
 │   ├── start.sh               # Node launcher (auto-config for local testing)
 │   └── cli.sh                 # CLI tool (no curl needed)
+├── docs/
+│   ├── ALGORITHMS.md          # Detailed algorithm documentation
+│   └── images/                # Architecture & algorithm diagrams
+│       ├── logo.png
+│       ├── architecture.png
+│       ├── chunking.png
+│       ├── raft.png
+│       ├── ricart_agrawala.png
+│       ├── waitfor_graph.png
+│       ├── two_phase_commit.png
+│       ├── combined_workflow.png
+│       └── fault_tolerance.png
 ├── data/                      # Chunk storage (created at runtime)
 │   ├── node1/chunks/          # Chunks on node 1
 │   ├── node2/chunks/          # Chunks on node 2
