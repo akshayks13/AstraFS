@@ -271,8 +271,9 @@ func (h *Handler) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 	_, _, err = h.Raft.Propose(cmd)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "Failed to propose: "+err.Error())
-		return
+		// Leadership may have changed during upload — forward to new leader
+		log.Printf("[API] Lost leadership during upload, forwarding proposal to new leader")
+		h.proposeCommand(cmd)
 	}
 
 	// Wait briefly for commit

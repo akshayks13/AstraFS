@@ -65,8 +65,8 @@ curl -X POST -F 'file=@/tmp/test.txt' http://192.168.1.10:8001/upload
 
 **PC 2** and **PC 3** download:
 ```bash
-curl http://192.168.1.20:8001/download/test.txt
-curl http://192.168.1.30:8001/download/test.txt
+curl http://192.168.1.20:8002/download/test.txt
+curl http://192.168.1.30:8003/download/test.txt
 ```
 
 > **Quorum Replication** — File replicated across all 3 machines.
@@ -79,8 +79,8 @@ curl http://192.168.1.30:8001/download/test.txt
 # PC 1 locks the file
 curl -X POST http://192.168.1.10:8001/lock/test.txt
 
-# PC 2 tries — BLOCKED
-curl -X POST http://192.168.1.20:8001/lock/test.txt
+# PC 2 tries — timeout
+curl -X POST http://192.168.1.20:8002/lock/test.txt
 
 # PC 1 edits while locked
 curl -X PUT http://192.168.1.10:8001/file/test.txt \
@@ -90,8 +90,8 @@ curl -X PUT http://192.168.1.10:8001/file/test.txt \
 curl -X POST http://192.168.1.10:8001/unlock/test.txt
 
 # Now PC 2 can lock
-curl -X POST http://192.168.1.20:8001/lock/test.txt
-curl -X POST http://192.168.1.20:8001/unlock/test.txt
+curl -X POST http://192.168.1.20:8002/lock/test.txt
+curl -X POST http://192.168.1.20:8002/unlock/test.txt
 ```
 
 > **Ricart-Agrawala** — Only one machine holds the lock at a time.
@@ -114,7 +114,7 @@ curl -s http://192.168.1.10:8001/file/fault.txt | python3 -m json.tool
 
 PC 2 can download:
 ```bash
-curl http://192.168.1.20:8001/download/fault.txt
+curl http://192.168.1.20:8002/download/fault.txt
 ```
 
 > **Quorum Under Failure** — Upload works despite 1 machine being down.
@@ -130,8 +130,8 @@ Stop the leader machine (`Ctrl+C`). The remaining node elects a new leader:
 
 Verify data is intact:
 ```bash
-curl http://192.168.1.20:8001/files
-curl http://192.168.1.20:8001/download/test.txt
+curl http://192.168.1.20:8002/files
+curl http://192.168.1.20:8002/download/test.txt
 ```
 
 > **Raft Failover** — Cluster survives leader crash.
@@ -145,8 +145,8 @@ Restart stopped machine with the same command from "Start Cluster" above.
 Verify all 3 have same data:
 ```bash
 curl http://192.168.1.10:8001/files
-curl http://192.168.1.20:8001/files
-curl http://192.168.1.30:8001/files
+curl http://192.168.1.20:8002/files
+curl http://192.168.1.30:8003/files
 ```
 
 > **Raft Log Catch-up** — Rejoined node syncs automatically.
@@ -162,14 +162,18 @@ curl -X POST -F 'file=@/tmp/a.txt' http://192.168.1.10:8001/upload
 curl -X POST -F 'file=@/tmp/b.txt' http://192.168.1.10:8001/upload
 
 # Create circular lock dependency
-curl -X POST http://192.168.1.10:8001/lock/a.txt     # PC 1 locks A
-curl -X POST http://192.168.1.20:8001/lock/b.txt     # PC 2 locks B
-curl -X POST http://192.168.1.10:8001/lock/b.txt     # PC 1 wants B — waits
-curl -X POST http://192.168.1.20:8001/lock/a.txt     # PC 2 wants A — deadlock!
+curl -X POST http://192.168.1.10:8001/lock/a.txt     # PC 1 locks a.txt
+curl -X POST http://192.168.1.20:8002/lock/b.txt     # PC 2 locks b.txt
 
-# Cleanup
+# Terminal 1 (Hangs)
+curl -X POST http://192.168.1.10:8001/lock/b.txt     # PC 1 wants b.txt — waits
+
+# Terminal 2 (Hangs, then WFG aborts)
+curl -X POST http://192.168.1.20:8002/lock/a.txt     # PC 2 wants a.txt — deadlock!
+
+# Cleanup (Node 2's request was aborted, so we only need to unlock Node 1's hold on a.txt and Node 2's hold on b.txt)
 curl -X POST http://192.168.1.10:8001/unlock/a.txt
-curl -X POST http://192.168.1.20:8001/unlock/b.txt
+curl -X POST http://192.168.1.20:8002/unlock/b.txt
 ```
 
 > **Wait-For Graph + DFS** — Deadlock detected and broken automatically.
@@ -185,7 +189,7 @@ Instead of using `curl`, you can use the interactive CLI from any machine:
 ./astrafs-cli 192.168.1.10:8001
 
 # Connect to PC 2
-./astrafs-cli 192.168.1.20:8001
+./astrafs-cli 192.168.1.20:8002
 ```
 
 > The CLI connects over the network — you can control Friend 2's node directly from PC 1 just by using their IP!
