@@ -54,6 +54,10 @@ type Coordinator struct {
 	deferred    map[string][]LockRequest // deferred replies per file
 	repliesRecv map[string]int           // count of replies received per file
 	replyCh     map[string]chan struct{} // signal when enough replies received
+	aborted     map[string]bool          // was this file's lock request aborted?
+
+	// Callback to get current Raft leader address for Deadlock WFG updates
+	GetLeader func() string
 }
 
 // NewCoordinator creates a new lock coordinator.
@@ -68,6 +72,7 @@ func NewCoordinator(nodeID int, peers []string) *Coordinator {
 		deferred:     make(map[string][]LockRequest),
 		repliesRecv:  make(map[string]int),
 		replyCh:      make(map[string]chan struct{}),
+		aborted:      make(map[string]bool),
 	}
 }
 
@@ -78,6 +83,7 @@ func (c *Coordinator) RequestLock(fileName string) error {
 	c.LamportClock++
 	ts := c.LamportClock
 	c.requesting[fileName] = true
+	c.aborted[fileName] = false
 	c.myTimestamp[fileName] = ts
 	c.repliesRecv[fileName] = 0
 	ch := make(chan struct{}, 1)
@@ -127,6 +133,13 @@ func (c *Coordinator) RequestLock(fileName string) error {
 	select {
 	case <-ch:
 		c.mu.Lock()
+		// Check if we were aborted by the deadlock detector
+		if c.aborted[fileName] {
+			c.requesting[fileName] = false
+			delete(c.aborted, fileName)
+			c.mu.Unlock()
+			return fmt.Errorf("lock request for %s aborted by deadlock detector", fileName)
+		}
 		c.inCS[fileName] = true
 		c.requesting[fileName] = false
 		c.mu.Unlock()
@@ -136,6 +149,7 @@ func (c *Coordinator) RequestLock(fileName string) error {
 		c.mu.Lock()
 		c.requesting[fileName] = false
 		delete(c.replyCh, fileName)
+		delete(c.aborted, fileName)
 		c.mu.Unlock()
 		return fmt.Errorf("lock acquisition timeout for %s", fileName)
 	}
@@ -179,27 +193,40 @@ func (c *Coordinator) HandleLockRequest(req LockRequest) LockReply {
 	}
 
 	// Otherwise, immediately grant
-	log.Printf("[Lock %d] Granting lock request from node %d for %s", c.NodeID, req.NodeID, fileName)
 	return LockReply{NodeID: c.NodeID, Granted: true}
 }
 
 // HandleLockReply processes an incoming lock reply.
 func (c *Coordinator) HandleLockReply(reply LockReply, fileName string) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 
 	if !c.requesting[fileName] {
+		c.mu.Unlock()
 		return
 	}
 
 	c.repliesRecv[fileName]++
-	if c.repliesRecv[fileName] >= len(c.Peers) {
+	count := c.repliesRecv[fileName]
+	needed := len(c.Peers)
+
+	// Track edge removal info before unlocking
+	shouldRemoveEdge := reply.Granted && reply.NodeID != 0
+	edgeHolder := reply.NodeID
+
+	if count >= needed {
+		log.Printf("[Lock %d] All replies received for %s — entering critical section", c.NodeID, fileName)
 		if ch, ok := c.replyCh[fileName]; ok {
 			select {
 			case ch <- struct{}{}:
 			default:
 			}
 		}
+	}
+	c.mu.Unlock()
+
+	// Send edge update outside the lock to avoid mutex deadlock during HTTP call
+	if shouldRemoveEdge {
+		c.sendEdgeUpdate(c.NodeID, edgeHolder, false)
 	}
 }
 
@@ -230,7 +257,7 @@ func (c *Coordinator) sendLockRequest(peer string, req LockRequest) {
 	if err != nil {
 		return
 	}
-	url := fmt.Sprintf("http://%s/lock/request", peer)
+	url := fmt.Sprintf("http://%s/internal/lock/request", peer)
 	resp, err := lockClient.Post(url, "application/json", bytes.NewReader(data))
 	if err != nil {
 		log.Printf("[Lock %d] Failed to send lock request to %s: %v", c.NodeID, peer, err)
@@ -242,6 +269,7 @@ func (c *Coordinator) sendLockRequest(peer string, req LockRequest) {
 
 	var reply LockReply
 	if err := json.NewDecoder(resp.Body).Decode(&reply); err != nil {
+		log.Printf("[Lock %d] Failed to decode lock reply from %s: %v", c.NodeID, peer, err)
 		// Count as granted if we can't decode
 		c.HandleLockReply(LockReply{Granted: true}, req.FileName)
 		return
@@ -249,8 +277,30 @@ func (c *Coordinator) sendLockRequest(peer string, req LockRequest) {
 
 	if reply.Granted {
 		c.HandleLockReply(reply, req.FileName)
+	} else {
+		log.Printf("[Lock %d] Peer %s deferred us for %s — waiting for release", c.NodeID, peer, req.FileName)
+		c.sendEdgeUpdate(c.NodeID, reply.NodeID, true) // Add edge: We are waiting for them
 	}
-	// If not granted, the peer has deferred us — we'll get a reply when they release
+}
+
+func (c *Coordinator) sendEdgeUpdate(waiter, holder int, isAdd bool) {
+	if c.GetLeader == nil {
+		return
+	}
+	leader := c.GetLeader()
+	if leader == "" {
+		return
+	}
+	endpoint := "remove"
+	if isAdd {
+		endpoint = "edge"
+	}
+	url := fmt.Sprintf("http://%s/internal/deadlock/%s", leader, endpoint)
+	data, _ := json.Marshal(map[string]int{"waiter": waiter, "holder": holder})
+	resp, err := lockClient.Post(url, "application/json", bytes.NewReader(data))
+	if err == nil {
+		resp.Body.Close()
+	}
 }
 
 func (c *Coordinator) sendReplyTo(req LockRequest) {
@@ -268,11 +318,33 @@ func (c *Coordinator) sendReplyTo(req LockRequest) {
 	}
 
 	for _, peer := range c.Peers {
-		url := fmt.Sprintf("http://%s/lock/reply", peer)
+		url := fmt.Sprintf("http://%s/internal/lock/reply", peer)
 		resp, err := lockClient.Post(url, "application/json", bytes.NewReader(data))
 		if err != nil {
 			continue
 		}
 		resp.Body.Close()
+	}
+}
+
+// HandleAbort forcefully aborts all pending lock requests due to deadlock detection.
+func (c *Coordinator) HandleAbort() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	for fileName, isRequesting := range c.requesting {
+		if isRequesting {
+			log.Printf("[Lock %d] ABORTED lock request for %s by Deadlock Detector!", c.NodeID, fileName)
+			c.aborted[fileName] = true
+			c.requesting[fileName] = false
+			if ch, ok := c.replyCh[fileName]; ok {
+				// Safely signal (don't close — avoids panic if multiple aborts fire)
+				select {
+				case ch <- struct{}{}:
+				default:
+				}
+				delete(c.replyCh, fileName)
+			}
+		}
 	}
 }

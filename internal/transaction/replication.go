@@ -144,11 +144,17 @@ func (tc *Coordinator) ReplicateChunk(txnID, chunkID string, data []byte, replic
 	}
 	voteMu.Unlock()
 
-	// Quorum check: need majority of replicas to succeed
-	quorum := len(replicas)/2 + 1
+	// Quorum check: need majority of ALL replicas to succeed.
+	// We assume the local node (the leader initiating this) ALWAYS has a copy,
+	// so total replicas involved is len(replicas) + 1.
+	totalReplicas := len(replicas) + 1
+	quorum := totalReplicas/2 + 1
+
+	// Since the local node is already successful, we need (quorum - 1) remote successes.
+	requiredRemoteSuccesses := quorum - 1
 
 	// Phase 2: Commit successful nodes, Abort failed nodes
-	if len(successNodes) >= quorum {
+	if len(successNodes) >= requiredRemoteSuccesses {
 		log.Printf("[Replication] Quorum reached for txn %s (%d/%d nodes) — committing successful nodes",
 			txnID, len(successNodes), len(replicas))
 
@@ -172,8 +178,8 @@ func (tc *Coordinator) ReplicateChunk(txnID, chunkID string, data []byte, replic
 	}
 
 	// Quorum NOT reached — abort everything
-	log.Printf("[Replication] Quorum NOT reached for txn %s (%d/%d nodes) — aborting all",
-		txnID, len(successNodes), len(replicas))
+	log.Printf("[Replication] Quorum NOT reached for txn %s (%d/%d remote nodes succeeded, needed %d) — aborting all",
+		txnID, len(successNodes), len(replicas), requiredRemoteSuccesses)
 	allNodes := append(successNodes, failedNodes...)
 	tc.sendDecisionToNodes(txnID, chunkID, allNodes, false)
 
@@ -184,7 +190,7 @@ func (tc *Coordinator) ReplicateChunk(txnID, chunkID string, data []byte, replic
 	return ReplicationResult{
 		SuccessNodes: nil,
 		FailedNodes:  replicas,
-		Error:        fmt.Errorf("quorum not reached: only %d/%d replicas succeeded (need %d)", len(successNodes), len(replicas), quorum),
+		Error:        fmt.Errorf("quorum not reached: only %d/%d remote replicas succeeded (need %d for total quorum of %d)", len(successNodes), len(replicas), requiredRemoteSuccesses, quorum),
 	}
 }
 

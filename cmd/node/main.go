@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
@@ -54,14 +56,38 @@ func main() {
 
 	// Initialize Ricart-Agrawala lock coordinator
 	lockCoord := lockpkg.NewCoordinator(cfg.ID, cfg.Peers)
+	lockCoord.GetLeader = func() string {
+		if raftNode.IsLeader() {
+			return cfg.AdvertiseAddr()
+		}
+		return raftNode.GetLeaderAddr()
+	}
 
 	// Initialize metrics
 	metrics := monitor.NewMetrics()
 
 	// Initialize deadlock detector (leader runs periodic detection)
 	deadlockDetector := deadlock.NewWaitForGraph(func(victimNodeID int) {
-		log.Printf("[Main] Deadlock victim: node %d — releasing its locks", victimNodeID)
-		// In a full implementation, this would trigger lock release via Raft
+		log.Printf("[Main] Deadlock victim: node %d — broadcasting abort signal", victimNodeID)
+
+		client := &http.Client{Timeout: 2 * time.Second}
+		data, _ := json.Marshal(map[string]int{"victimNodeId": victimNodeID})
+
+		// Send to all peers
+		for _, peer := range cfg.Peers {
+			url := fmt.Sprintf("http://%s/internal/lock/abort", peer)
+			resp, err := client.Post(url, "application/json", bytes.NewReader(data))
+			if err == nil {
+				resp.Body.Close()
+			}
+		}
+
+		// Also send to self (in case the leader itself is the victim)
+		url := fmt.Sprintf("http://%s/internal/lock/abort", cfg.AdvertiseAddr())
+		resp, err := client.Post(url, "application/json", bytes.NewReader(data))
+		if err == nil {
+			resp.Body.Close()
+		}
 	})
 
 	// Build API handler

@@ -95,9 +95,15 @@ func (h *Handler) NewRouter() *mux.Router {
 	r.HandleFunc("/transaction/prepare", h.handleTxnPrepare).Methods("POST")
 	r.HandleFunc("/transaction/commit", h.handleTxnCommit).Methods("POST")
 
-	// Lock internal RPCs
-	r.HandleFunc("/lock/request", h.handleLockRequest).Methods("POST")
-	r.HandleFunc("/lock/reply", h.handleLockReply).Methods("POST")
+	// Lock internal RPCs (use /internal/ prefix to avoid conflict with /lock/{filename})
+	r.HandleFunc("/internal/lock/request", h.handleLockRequest).Methods("POST")
+	r.HandleFunc("/internal/lock/reply", h.handleLockReply).Methods("POST")
+	r.HandleFunc("/internal/lock/abort", h.handleLockAbort).Methods("POST")
+
+	// Raft and Deadlock internal forwards
+	r.HandleFunc("/internal/raft/propose", h.handleRaftPropose).Methods("POST")
+	r.HandleFunc("/internal/deadlock/edge", h.handleDeadlockEdge).Methods("POST")
+	r.HandleFunc("/internal/deadlock/remove", h.handleDeadlockRemoveEdge).Methods("POST")
 
 	// Monitoring
 	r.HandleFunc("/status", h.handleStatus).Methods("GET")
@@ -679,30 +685,20 @@ func (h *Handler) handleLock(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Check if already locked
-	if h.SM.IsLocked(fileName) {
-		lockInfo := h.SM.GetLock(fileName)
-		writeError(w, http.StatusConflict, fmt.Sprintf("File already locked by node %d", lockInfo.Owner))
-		return
-	}
-
 	// Use Ricart-Agrawala to acquire distributed lock
 	if err := h.LockCoord.RequestLock(fileName); err != nil {
 		writeError(w, http.StatusInternalServerError, "Failed to acquire lock: "+err.Error())
 		return
 	}
 
-	// Record in Raft (forwarded through leader)
-	if h.Raft.IsLeader() {
-		cmd, err := statemachine.BuildCommand(statemachine.CmdLockFile, statemachine.LockFilePayload{
-			FileName:  fileName,
-			NodeID:    h.NodeID,
-			Timestamp: time.Now().UnixNano(),
-		})
-		if err == nil {
-			h.Raft.Propose(cmd)
-			time.Sleep(300 * time.Millisecond)
-		}
+	// Record in Raft
+	cmd, err := statemachine.BuildCommand(statemachine.CmdLockFile, statemachine.LockFilePayload{
+		FileName:  fileName,
+		NodeID:    h.NodeID,
+		Timestamp: time.Now().UnixNano(),
+	})
+	if err == nil {
+		h.proposeCommand(cmd)
 	}
 
 	h.Metrics.Inc("locks_acquired")
@@ -714,26 +710,102 @@ func (h *Handler) handleUnlock(w http.ResponseWriter, r *http.Request) {
 	fileName := vars["filename"]
 
 	if !h.LockCoord.IsHolding(fileName) {
-		writeError(w, http.StatusBadRequest, "Not holding lock for this file")
+		// Check if another node holds it
+		if h.SM.IsLocked(fileName) {
+			lockInfo := h.SM.GetLock(fileName)
+			writeError(w, http.StatusConflict, fmt.Sprintf("File is locked by node %d — unlock from that node", lockInfo.Owner))
+		} else {
+			writeError(w, http.StatusBadRequest, "File is not locked")
+		}
 		return
 	}
 
 	h.LockCoord.ReleaseLock(fileName)
 
 	// Record in Raft
-	if h.Raft.IsLeader() {
-		cmd, err := statemachine.BuildCommand(statemachine.CmdUnlockFile, statemachine.LockFilePayload{
-			FileName: fileName,
-			NodeID:   h.NodeID,
-		})
-		if err == nil {
-			h.Raft.Propose(cmd)
-			time.Sleep(300 * time.Millisecond)
-		}
+	cmd, err := statemachine.BuildCommand(statemachine.CmdUnlockFile, statemachine.LockFilePayload{
+		FileName: fileName,
+		NodeID:   h.NodeID,
+	})
+	if err == nil {
+		h.proposeCommand(cmd)
 	}
 
 	h.Metrics.Inc("locks_released")
 	writeSuccess(w, map[string]string{"fileName": fileName, "status": "unlocked"})
+}
+
+// proposeCommand proposes a command to Raft. If not leader, it forwards to the leader.
+func (h *Handler) proposeCommand(cmd []byte) {
+	if h.Raft.IsLeader() {
+		h.Raft.Propose(cmd)
+		time.Sleep(300 * time.Millisecond)
+		return
+	}
+
+	leader := h.Raft.GetLeaderAddr()
+	if leader == "" {
+		log.Printf("[API] Cannot propose command — no leader known")
+		return
+	}
+
+	log.Printf("[API] Forwarding command proposal to leader %s", leader)
+	client := &http.Client{Timeout: 3 * time.Second}
+	url := fmt.Sprintf("http://%s/internal/raft/propose", leader)
+	resp, err := client.Post(url, "application/octet-stream", bytes.NewReader(cmd))
+	if err != nil {
+		log.Printf("[API] Failed to forward proposal: %v", err)
+		return
+	}
+	resp.Body.Close()
+	time.Sleep(300 * time.Millisecond)
+}
+
+// handleRaftPropose allows followers to push state machine commands to the Leader
+func (h *Handler) handleRaftPropose(w http.ResponseWriter, r *http.Request) {
+	if !h.Raft.IsLeader() {
+		writeError(w, http.StatusBadGateway, "I am not the leader")
+		return
+	}
+	cmdData, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	h.Raft.Propose(cmdData)
+	writeSuccess(w, map[string]string{"status": "proposed"})
+}
+
+// ---- Deadlock Edge Forwarding ----
+
+func (h *Handler) handleDeadlockEdge(w http.ResponseWriter, r *http.Request) {
+	if !h.Raft.IsLeader() {
+		writeError(w, http.StatusBadGateway, "I am not the leader")
+		return
+	}
+	var req struct {
+		Waiter int `json:"waiter"`
+		Holder int `json:"holder"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
+		h.Deadlock.AddEdge(req.Waiter, req.Holder)
+	}
+	writeSuccess(w, map[string]string{"status": "recorded"})
+}
+
+func (h *Handler) handleDeadlockRemoveEdge(w http.ResponseWriter, r *http.Request) {
+	if !h.Raft.IsLeader() {
+		writeError(w, http.StatusBadGateway, "I am not the leader")
+		return
+	}
+	var req struct {
+		Waiter int `json:"waiter"`
+		Holder int `json:"holder"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
+		h.Deadlock.RemoveEdge(req.Waiter, req.Holder)
+	}
+	writeSuccess(w, map[string]string{"status": "removed"})
 }
 
 // ---- Chunk Serving ----
@@ -929,6 +1001,18 @@ func (h *Handler) handleLockReply(w http.ResponseWriter, r *http.Request) {
 	}
 
 	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+}
+
+func (h *Handler) handleLockAbort(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		VictimNodeID int `json:"victimNodeId"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
+		if req.VictimNodeID == h.NodeID {
+			h.LockCoord.HandleAbort()
+		}
+	}
+	writeSuccess(w, map[string]string{"status": "aborted"})
 }
 
 // ---- Monitoring Endpoints ----
