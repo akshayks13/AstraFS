@@ -49,7 +49,7 @@ func main() {
 		sm.Apply(entry.Command)
 	})
 
-	// Initialize 2PC coordinator
+	// Initialize replication coordinator
 	txnCoord := transaction.NewCoordinator()
 
 	// Initialize Ricart-Agrawala lock coordinator

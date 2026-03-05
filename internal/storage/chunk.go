@@ -74,7 +74,7 @@ func (cs *ChunkStore) SplitFile(fileName string, reader io.Reader) ([]ChunkInfo,
 	return chunks, nil
 }
 
-// StoreChunkTemp writes a chunk to the temporary directory (2PC prepare phase).
+// StoreChunkTemp writes a chunk to the temporary directory (replication prepare phase).
 func (cs *ChunkStore) StoreChunkTemp(txnID, chunkID string, data []byte) error {
 	dir := filepath.Join(cs.DataDir, "tmp", txnID)
 	if err := os.MkdirAll(dir, 0755); err != nil {
@@ -84,7 +84,7 @@ func (cs *ChunkStore) StoreChunkTemp(txnID, chunkID string, data []byte) error {
 	return os.WriteFile(path, data, 0644)
 }
 
-// CommitChunk moves a chunk from temporary to permanent storage (2PC commit phase).
+// CommitChunk moves a chunk from temporary to permanent storage (replication commit phase).
 func (cs *ChunkStore) CommitChunk(txnID, chunkID string) error {
 	tmpPath := filepath.Join(cs.DataDir, "tmp", txnID, chunkID)
 	finalPath := filepath.Join(cs.DataDir, "chunks", chunkID)
@@ -106,7 +106,7 @@ func (cs *ChunkStore) CommitChunk(txnID, chunkID string) error {
 	return nil
 }
 
-// RollbackChunk deletes a temporary chunk (2PC abort phase).
+// RollbackChunk deletes a temporary chunk (replication abort phase).
 func (cs *ChunkStore) RollbackChunk(txnID, chunkID string) error {
 	tmpPath := filepath.Join(cs.DataDir, "tmp", txnID, chunkID)
 	_ = os.Remove(tmpPath)
@@ -137,7 +137,7 @@ func (cs *ChunkStore) HasChunk(chunkID string) bool {
 	return err == nil
 }
 
-// StoreChunkDirect stores a chunk directly to permanent storage (no 2PC).
+// StoreChunkDirect stores a chunk directly to permanent storage (skips replication phases).
 func (cs *ChunkStore) StoreChunkDirect(chunkID string, data []byte) error {
 	path := filepath.Join(cs.DataDir, "chunks", chunkID)
 	return os.WriteFile(path, data, 0644)

@@ -19,7 +19,7 @@ AstraFS is a distributed file storage system demonstrating advanced distributed 
 - **Raft Consensus** — Leader election, log replication, and metadata consistency
 - **Ricart–Agrawala** — Distributed mutual exclusion for concurrent write prevention
 - **Wait-For Graph** — Deadlock detection via DFS cycle detection
-- **Two-Phase Commit (2PC)** — Atomic chunk replication across nodes
+- **Quorum-Based Replication** — Majority-based chunk replication across nodes
 - **Chunk Storage** — Files split into fixed-size chunks with configurable replication
 - **Leader Auto-Forwarding** — Any node accepts requests; writes are transparently forwarded to the leader
 
@@ -40,7 +40,7 @@ AstraFS separates **metadata** from **chunk data**:
 | Layer | What | Where | Consistency |
 |-------|------|-------|-------------|
 | **Metadata** | File names, chunk IDs, chunk locations, locks | Replicated to **all nodes** via Raft log | Strong (Raft consensus) |
-| **Chunk Data** | Actual file content (split into fixed-size chunks) | Stored on **configurable replicas** (default 3) | Replicated via 2PC |
+| **Chunk Data** | Actual file content (split into fixed-size chunks) | Stored on **configurable replicas** (default 3) | Replicated via Quorum |
 
 **Key point:** Every node has a full copy of metadata. When you query `/files` or `/status`, any node can answer. Write operations (upload, delete, edit) are forwarded to the leader automatically.
 
@@ -63,7 +63,7 @@ When you upload a file, AstraFS splits it into **fixed-size chunks** (default 1M
   │  1.0 MB  │  │  1.0 MB  │  │  1.0 MB  │  │  0.2 MB  │
   │ a1b2c3.. │  │ d4e5f6.. │  │ 78901a.. │  │ bc23de.. │
   └──────────┘  └──────────┘  └──────────┘  └──────────┘
-                         │  Replicate to all nodes (2PC)
+                         │  Replicate to nodes (Quorum)
                          ▼
   Node 1: [chunk0, chunk1, chunk2, chunk3]  ← full copy
   Node 2: [chunk0, chunk1, chunk2, chunk3]  ← full copy
@@ -392,13 +392,13 @@ Before modifying a file, a node must acquire a **distributed lock** by requestin
 
 The leader maintains a **Wait-For Graph** and runs **DFS cycle detection** every 2 seconds. If a circular dependency is found (deadlock), the youngest transaction is aborted to release locks.
 
-### Two-Phase Commit (2PC)
+### Quorum-Based Replication
 
 <p align="center">
-  <img src="docs/images/two_phase_commit.png" alt="Two-Phase Commit Protocol" width="550">
+  <img src="docs/images/quorum_replication.png" alt="Quorum-Based Replication" width="550">
 </p>
 
-2PC ensures **atomic chunk replication** — either all nodes store the chunk, or none do. Phase 1 (Prepare) collects votes; Phase 2 (Commit/Abort) finalises based on unanimous agreement.
+Quorum-based replication ensures chunk data reaches a **majority** of nodes. Phase 1 (Prepare) collects votes from replicas; Phase 2 selectively commits successful nodes and aborts failed ones. Uploads succeed as long as a quorum is reached — no single node failure can block an upload.
 
 ### How They Work Together
 
@@ -442,7 +442,7 @@ DS_Project/
 │   ├── statemachine/          # Replicated state machine (metadata)
 │   ├── lock/lock.go           # Ricart–Agrawala lock coordinator
 │   ├── deadlock/deadlock.go   # Wait-For Graph deadlock detector
-│   ├── transaction/twophase.go # 2PC transaction coordinator
+│   ├── transaction/replication.go # Quorum-based replication coordinator
 │   ├── storage/chunk.go       # Chunk storage engine
 │   ├── api/handler.go         # HTTP API handlers + leader proxy
 │   └── monitor/monitor.go     # Metrics & monitoring
@@ -458,7 +458,7 @@ DS_Project/
 │       ├── raft.png
 │       ├── ricart_agrawala.png
 │       ├── waitfor_graph.png
-│       ├── two_phase_commit.png
+│       ├── quorum_replication.png
 │       ├── combined_workflow.png
 │       └── fault_tolerance.png
 ├── data/                      # Chunk storage (created at runtime)
@@ -482,5 +482,5 @@ DS_Project/
 | Leader Forwarding       | HTTP Reverse Proxy      | `internal/api/handler.go`       |
 | Mutual Exclusion        | Ricart–Agrawala         | `internal/lock/lock.go`         |
 | Deadlock Detection      | Wait-For Graph + DFS    | `internal/deadlock/deadlock.go` |
-| Distributed Transaction | Two-Phase Commit        | `internal/transaction/twophase.go` |
+| Distributed Transaction | Quorum-Based Replication | `internal/transaction/replication.go` |
 | Failure Recovery        | Raft Re-election        | `internal/raft/raft.go`         |

@@ -49,7 +49,7 @@ const (
 	TxnAborted   TxnStatus = "ABORTED"
 )
 
-// TxnRecord tracks a 2PC transaction.
+// TxnRecord tracks a replication transaction.
 type TxnRecord struct {
 	TxnID        string    `json:"txnId"`
 	Status       TxnStatus `json:"status"`

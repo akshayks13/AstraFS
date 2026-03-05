@@ -28,7 +28,7 @@ graph TD
             
             subgraph Protocol["⚙️ Distributed Protocols"]
                 direction LR
-                TPC["Two-Phase Commit (2PC)<br/>(twophase.go)"]
+                TPC["Quorum-Based Replication<br/>(replication.go)"]
                 Raft["Raft Consensus Engine<br/>(raft.go)"]
             end
             
@@ -49,7 +49,7 @@ graph TD
         Peers["☁️ Other Peer Nodes in Cluster"]
         
         Raft <-->|"RPC AppendEntries / RequestVote"| Peers
-        TPC <-->|"Phase 1 (Prepare) / Phase 2 (Commit)"| Peers
+        TPC <-->|"Phase 1 (Prepare) / Phase 2 (Commit/Abort)"| Peers
         RA <-->|"Request / Reply / Defer"| Peers
     end
     
@@ -195,26 +195,25 @@ Detection:
 
 ---
 
-## 4. Two-Phase Commit (2PC)
+## 4. Quorum-Based Replication
 
-**File:** `internal/transaction/twophase.go`
+**File:** `internal/transaction/replication.go`
 
 ### What It Does
 
-2PC ensures that when a file is replicated across multiple nodes, **either ALL replicas succeed or NONE do**. This is called **atomicity**.
+Quorum-Based Replication ensures that when a file chunk is replicated across multiple nodes, the upload succeeds as long as a **majority (quorum)** of replicas confirm. Unlike strict Two-Phase Commit where _all_ must succeed, this approach tolerates minority failures while still guaranteeing data availability.
 
 ### Why It's Needed
 
-When you upload a file, it's split into chunks and each chunk is stored on multiple nodes (replication factor = 3). Without 2PC:
+When you upload a file, it's split into chunks and each chunk is stored on multiple nodes (replication factor = 3). Without quorum replication:
 ```
 Upload "data.csv" → chunked into [chunk_A, chunk_B]
-  - chunk_A stored on Node 1 ✅, Node 2 ✅, Node 3 ✅
-  - chunk_B stored on Node 1 ✅, Node 2 ✅, Node 3 ❌ (disk full!)
+  - chunk_A sent to Node 1 ✅, Node 2 ✅, Node 3 ❌ (disk full!)
 
-Result: Node 3 has an incomplete file — data corruption
+With strict 2PC: ABORT everything — upload fails completely
+With Quorum:     2/3 succeeded (majority) — upload succeeds!
+                 Metadata records chunk_A on [Node 1, Node 2] only
 ```
-
-With 2PC, if ANY node fails, ALL nodes roll back. The file either fully exists everywhere, or doesn't exist at all.
 
 ### How It Works
 
@@ -225,12 +224,25 @@ Phase 1 — PREPARE:
   Node 2: writes chunk to temp directory → votes YES
   Node 3: disk full → votes NO
 
-Phase 2 — Decision:
-  All YES? → Leader sends COMMIT → nodes move chunks from temp to permanent
-  Any NO?  → Leader sends ABORT  → nodes delete temp chunks
+Phase 2 — Decision (Quorum = ⌊N/2⌋ + 1 = 2):
+  2 out of 3 voted YES → Quorum reached!
+  → Send COMMIT to Node 1 and Node 2 (move temp → permanent)
+  → Send ABORT to Node 3 (clean up temp files)
+  → Metadata records: chunk_A is on [Node 1, Node 2]
 
-In this example: Node 3 voted NO → ABORT → Node 1 and Node 2 delete temp chunks
+If only 1 out of 3 voted YES → Quorum NOT reached:
+  → Send ABORT to all nodes (roll back everything)
+  → Upload fails
 ```
+
+### Key Advantage Over Strict 2PC
+
+| | Strict 2PC | Quorum-Based |
+|---|---|---|
+| Decision rule | ALL must succeed | MAJORITY must succeed |
+| 1 node fails | Upload ABORTED | Upload SUCCEEDS |
+| Metadata accuracy | Lists all nodes (may be wrong) | Lists only successful nodes |
+| Availability | Low (any failure = abort) | High (tolerates minority failures) |
 
 ---
 
@@ -245,8 +257,8 @@ In this example: Node 3 voted NO → ABORT → Node 1 and Node 2 delete temp chu
                 └─────────┬──────────┘
                           │
                 ┌─────────▼──────────┐
-                │  Two-Phase Commit  │  Step 2: Replicate chunks atomically
-                │  (Atomic Replication)│        (all replicas or none)
+                │  Quorum-Based      │  Step 2: Replicate chunks to peers
+                │  Replication        │        (majority must succeed)
                 └─────────┬──────────┘
                           │
                 ┌─────────▼──────────┐
@@ -274,10 +286,10 @@ Meanwhile, in the background:
 | Who is the leader? Where is the metadata? | **Raft** | Nodes disagree on cluster state |
 | Two users editing same file simultaneously | **Ricart–Agrawala** | Data corruption from concurrent writes |
 | Circular lock dependencies | **Wait-For Graph** | System freezes (deadlock) |
-| Partial replication failures | **Two-Phase Commit** | Some nodes have incomplete files |
+| Partial replication failures | **Quorum-Based Replication** | Metadata lies about chunk locations |
 
 They are **complementary**, not redundant:
 - **Raft** ensures all nodes have the **same view** of the world
 - **Ricart–Agrawala** ensures only **one writer at a time** per file
-- **2PC** ensures all-or-nothing for **data replication**
+- **Quorum Replication** ensures chunks are replicated to a **majority** and metadata is accurate
 - **WFG** ensures the lock system **never gets stuck**

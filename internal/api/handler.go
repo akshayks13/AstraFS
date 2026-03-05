@@ -91,7 +91,7 @@ func (h *Handler) NewRouter() *mux.Router {
 	r.HandleFunc("/raft/requestVote", h.handleRaftRequestVote).Methods("POST")
 	r.HandleFunc("/raft/appendEntries", h.handleRaftAppendEntries).Methods("POST")
 
-	// 2PC internal RPCs
+	// Replication internal RPCs
 	r.HandleFunc("/transaction/prepare", h.handleTxnPrepare).Methods("POST")
 	r.HandleFunc("/transaction/commit", h.handleTxnCommit).Methods("POST")
 
@@ -212,22 +212,24 @@ func (h *Handler) handleUpload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Replicate to peers using 2PC
+	// Replicate to peers using quorum-based replication
 	chunkLocs := make(map[string][]string)
 	for _, chunk := range chunks {
 		txnID := fmt.Sprintf("txn-%s-%s-%d", fileName, chunk.ChunkID, time.Now().UnixNano())
 
+		// Start with local node (always has the chunk)
+		locs := []string{h.Addr}
+
 		if len(replicas) > 0 {
-			if err := h.TxnCoord.ReplicateChunk(txnID, chunk.ChunkID, chunk.Data, replicas); err != nil {
-				log.Printf("[API] Warning: replication failed for chunk %s: %v", chunk.ChunkID, err)
+			result := h.TxnCoord.ReplicateChunk(txnID, chunk.ChunkID, chunk.Data, replicas)
+			if result.Error != nil {
+				log.Printf("[API] Warning: quorum not reached for chunk %s: %v", chunk.ChunkID, result.Error)
 				// Continue — at least we have local copy
 			}
+			// Only add nodes that actually stored the chunk
+			locs = append(locs, result.SuccessNodes...)
 		}
 
-		locs := []string{h.Addr}
-		for _, r := range replicas {
-			locs = append(locs, r)
-		}
 		chunkLocs[chunk.ChunkID] = locs
 	}
 
@@ -529,20 +531,24 @@ func (h *Handler) handleFileEdit(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Replicate
+	// Replicate using quorum-based replication
 	replicas := h.selectReplicas()
 	chunkLocs := make(map[string][]string)
 	for _, chunk := range chunks {
 		txnID := fmt.Sprintf("txn-%s-%s-%d", fileName, chunk.ChunkID, time.Now().UnixNano())
-		if len(replicas) > 0 {
-			if err := h.TxnCoord.ReplicateChunk(txnID, chunk.ChunkID, chunk.Data, replicas); err != nil {
-				log.Printf("[API] Warning: replication failed for chunk %s: %v", chunk.ChunkID, err)
-			}
-		}
+
+		// Start with local node (always has the chunk)
 		locs := []string{h.Addr}
-		for _, r := range replicas {
-			locs = append(locs, r)
+
+		if len(replicas) > 0 {
+			result := h.TxnCoord.ReplicateChunk(txnID, chunk.ChunkID, chunk.Data, replicas)
+			if result.Error != nil {
+				log.Printf("[API] Warning: quorum not reached for chunk %s: %v", chunk.ChunkID, result.Error)
+			}
+			// Only add nodes that actually stored the chunk
+			locs = append(locs, result.SuccessNodes...)
 		}
+
 		chunkLocs[chunk.ChunkID] = locs
 	}
 
@@ -852,7 +858,7 @@ func (h *Handler) handleRaftAppendEntries(w http.ResponseWriter, r *http.Request
 	json.NewEncoder(w).Encode(reply)
 }
 
-// ---- 2PC Internal RPCs ----
+// ---- Replication Internal RPCs ----
 
 func (h *Handler) handleTxnPrepare(w http.ResponseWriter, r *http.Request) {
 	var req transaction.PrepareRequest
