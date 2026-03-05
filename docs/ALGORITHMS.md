@@ -28,7 +28,7 @@ graph TD
             
             subgraph Protocol["⚙️ Distributed Protocols"]
                 direction LR
-                TPC["Quorum-Based Replication<br/>(replication.go)"]
+                QR["Quorum-Based Replication<br/>(replication.go)"]
                 Raft["Raft Consensus Engine<br/>(raft.go)"]
             end
             
@@ -39,17 +39,17 @@ graph TD
             end
             
             Proxy -->|"Lock / Unlock"| RA
-            Proxy -->|"File Upload (Replicate Chunks)"| TPC
+            Proxy -->|"File Upload (Replicate Chunks)"| QR
             Proxy -->|"Commit Metadata / Leader Election"| Raft
             
             Raft ==>|"Applies Log Entries"| SM
-            TPC ==>|"Writes Data Blocks"| CS
+            QR ==>|"Writes Data Blocks"| CS
         end
         
         Peers["☁️ Other Peer Nodes in Cluster"]
         
         Raft <-->|"RPC AppendEntries / RequestVote"| Peers
-        TPC <-->|"Phase 1 (Prepare) / Phase 2 (Commit/Abort)"| Peers
+        QR <-->|"Quorum Replication (Prepare / Commit majority)"| Peers
         RA <-->|"Request / Reply / Defer"| Peers
     end
     
@@ -60,7 +60,7 @@ graph TD
     classDef accent fill:#fff3e0,stroke:#e65100,stroke-width:2px,color:#000
     classDef storage fill:#e8f5e9,stroke:#2e7d32,stroke-width:2px,color:#000
     
-    class API,Proxy,Raft,TPC,RA,WFG primary
+    class API,Proxy,Raft,QR,RA,WFG primary
     class SM,CS storage
     class Client,Peers accent
 ```
