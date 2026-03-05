@@ -36,19 +36,19 @@ go build -o astrafs-cli ./cmd/cli/main.go
 **PC 1:**
 ```bash
 ./astrafs --id=1 --host=192.168.1.10 --port=8001 \
-  --peers=192.168.1.20:8001,192.168.1.30:8001 --data-dir=./data/node1
+  --peers=192.168.1.20:8001,192.168.1.30:8001 
 ```
 
 **PC 2:**
 ```bash
 ./astrafs --id=2 --host=192.168.1.20 --port=8001 \
-  --peers=192.168.1.10:8001,192.168.1.30:8001 --data-dir=./data/node1
+  --peers=192.168.1.10:8001,192.168.1.30:8001 
 ```
 
 **PC 3:**
 ```bash
 ./astrafs --id=3 --host=192.168.1.30 --port=8001 \
-  --peers=192.168.1.10:8001,192.168.1.20:8001 --data-dir=./data/node1
+  --peers=192.168.1.10:8001,192.168.1.20:8001 
 ```
 
 > **Raft Leader Election:** One node becomes leader, others vote for it.

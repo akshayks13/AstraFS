@@ -135,13 +135,13 @@ You can use **any number of nodes**. Each node needs a unique ID and a list of a
 
 ```bash
 # Machine 1 (192.168.1.10)
-./astrafs --id=1 --port=8000 --peers=192.168.1.20:8000,192.168.1.30:8000
+./astrafs --id=1 --host=192.168.1.10 --port=8000 --peers=192.168.1.20:8000,192.168.1.30:8000
 
 # Machine 2 (192.168.1.20)
-./astrafs --id=2 --port=8000 --peers=192.168.1.10:8000,192.168.1.30:8000
+./astrafs --id=2 --host=192.168.1.20 --port=8000 --peers=192.168.1.10:8000,192.168.1.30:8000
 
 # Machine 3 (192.168.1.30)
-./astrafs --id=3 --port=8000 --peers=192.168.1.10:8000,192.168.1.20:8000
+./astrafs --id=3 --host=192.168.1.30 --port=8000 --peers=192.168.1.10:8000,192.168.1.20:8000
 ```
 
 **Local testing (single machine — simplest way):**
