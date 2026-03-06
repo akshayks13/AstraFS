@@ -2,6 +2,8 @@
 
 > Run AstraFS across **3 computers** on the same network.
 
+![Multi-System Architecture Diagram](./images/multi_system_diagram.png)
+
 ## Setup
 
 ### Find each machine's IP
