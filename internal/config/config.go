@@ -24,7 +24,7 @@ func Parse() (*NodeConfig, error) {
 	port := flag.Int("port", 8000, "HTTP listen port")
 	peers := flag.String("peers", "", "Comma-separated peer addresses (host:port)")
 	dataDir := flag.String("data-dir", "./data", "Directory for chunk storage")
-	chunkSize := flag.Int("chunk-size", 1024*1024, "Chunk size in bytes (default 1MB)")
+	chunkSize := flag.Int("chunk-size", 1024*1024, "Chunk size in bytes (default 1MB)") // Can modify to 1024 for testing
 	replicationFactor := flag.Int("replication-factor", 3, "Number of replicas per chunk")
 
 	flag.Parse()

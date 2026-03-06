@@ -24,7 +24,7 @@ const (
 
 var (
 	nodeAddr string
-	client   = &http.Client{Timeout: 10 * time.Second}
+	client   = &http.Client{Timeout: 30 * time.Second}
 	scanner  *bufio.Scanner
 )
 
