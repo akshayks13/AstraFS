@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/images/logo.png" alt="AstraFS network logo" width="340">
+  <img src="docs/images/astrafs-logo.png" alt="AstraFS network logo" width="410">
 </p>
 
 <p align="center">A distributed file storage prototype with Raft metadata replication.</p>
