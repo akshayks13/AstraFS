@@ -2,7 +2,10 @@ package api
 
 import (
 	"bytes"
+	"context"
+	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -162,11 +165,11 @@ func (h *Handler) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Parse multipart form
-	if err := r.ParseMultipartForm(64 << 20); err != nil { // 64MB max
+	if err := r.ParseMultipartForm(64 << 20); err != nil {
 		writeError(w, http.StatusBadRequest, "Failed to parse form: "+err.Error())
 		return
 	}
+	defer r.MultipartForm.RemoveAll()
 
 	file, header, err := r.FormFile("file")
 	if err != nil {
@@ -176,137 +179,69 @@ func (h *Handler) handleUpload(w http.ResponseWriter, r *http.Request) {
 	defer file.Close()
 
 	fileName := header.Filename
-	log.Printf("[API] Upload request for: %s (%d bytes)", fileName, header.Size)
-
-	// Check if file is locked
 	if h.SM.IsLocked(fileName) {
-		writeError(w, http.StatusConflict, "File is locked by another client/node")
+		writeOperationError(w, statemachine.ErrFileLocked)
 		return
 	}
-
-	// Read file data
-	fileData, err := io.ReadAll(file)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "Failed to read file: "+err.Error())
-		return
-	}
-
-	// Clean up old chunks if re-uploading the same file
-	existingFile := h.SM.GetFile(fileName)
-	if existingFile != nil {
-		for _, oldChunkID := range existingFile.ChunkIDs {
-			_ = h.Store.DeleteChunk(oldChunkID)
-		}
-		log.Printf("[API] Cleaned up %d old chunks for re-upload of %s", len(existingFile.ChunkIDs), fileName)
-	}
-
-	// Split into chunks
-	chunks, err := h.Store.SplitFile(fileName, bytes.NewReader(fileData))
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "Failed to split file: "+err.Error())
-		return
-	}
-
-	// Determine replica targets
-	replicas := h.selectReplicas()
-
-	// Store chunks locally first
-	for _, chunk := range chunks {
-		if err := h.Store.StoreChunkDirect(chunk.ChunkID, chunk.Data); err != nil {
-			writeError(w, http.StatusInternalServerError, "Failed to store chunk locally: "+err.Error())
-			return
-		}
-	}
-
-	// Replicate to peers using quorum-based replication
-	chunkLocs := make(map[string][]string)
-	for _, chunk := range chunks {
-		txnID := fmt.Sprintf("txn-%s-%s-%d", fileName, chunk.ChunkID, time.Now().UnixNano())
-
-		// Start with local node (always has the chunk)
-		locs := []string{h.Addr}
-
-		if len(replicas) > 0 {
-			result := h.TxnCoord.ReplicateChunk(txnID, chunk.ChunkID, chunk.Data, replicas)
-			if result.Error != nil {
-				log.Printf("[API] Warning: quorum not reached for chunk %s: %v", chunk.ChunkID, result.Error)
-				// Continue — at least we have local copy
-			}
-			// Only add nodes that actually stored the chunk
-			locs = append(locs, result.SuccessNodes...)
-		}
-
-		chunkLocs[chunk.ChunkID] = locs
-	}
-
-	// Build file metadata
-	chunkIDs := make([]string, len(chunks))
-	for i, c := range chunks {
-		chunkIDs[i] = c.ChunkID
-	}
-
-	now := time.Now().Unix()
-	// Check if file already exists (update vs create)
-	existingMeta := h.SM.GetFile(fileName)
-	createdAt := now
-	if existingMeta != nil && existingMeta.CreatedAt > 0 {
-		createdAt = existingMeta.CreatedAt
-	}
-
-	fileMeta := statemachine.FileMeta{
-		FileName:  fileName,
-		ChunkIDs:  chunkIDs,
-		ChunkLocs: chunkLocs,
-		Size:      int64(len(fileData)),
-		CreatedAt: createdAt,
-		UpdatedAt: now,
-	}
-
-	// Propose to Raft
-	cmd, err := statemachine.BuildCommand(statemachine.CmdPutFile, statemachine.PutFilePayload{FileMeta: fileMeta})
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "Failed to build command: "+err.Error())
-		return
-	}
-
-	_, _, err = h.Raft.Propose(cmd)
-	if err != nil {
-		// Leadership may have changed during upload — forward to new leader
-		log.Printf("[API] Lost leadership during upload, forwarding proposal to new leader")
-		h.proposeCommand(cmd)
-	}
-
-	// Wait briefly for commit
-	time.Sleep(500 * time.Millisecond)
-
-	isUpdate := existingFile != nil
 	action := "uploaded"
-	if isUpdate {
+	if h.SM.GetFile(fileName) != nil {
 		action = "updated"
 	}
 
+	meta, chunks, err := h.storeFile(r.Context(), fileName, file, false)
+	if err != nil {
+		writeOperationError(w, err)
+		return
+	}
 	h.Metrics.Inc("uploads")
-
-	// Build chunk detail list for response
 	chunkDetail := make([]map[string]interface{}, len(chunks))
-	for i, c := range chunks {
+	for i, chunk := range chunks {
 		chunkDetail[i] = map[string]interface{}{
-			"index":     i,
-			"chunkId":   c.ChunkID,
-			"size":      len(c.Data),
-			"locations": chunkLocs[c.ChunkID],
+			"index": i, "chunkId": chunk.ChunkID, "size": len(chunk.Data),
+			"locations": meta.ChunkLocs[chunk.ChunkID],
 		}
 	}
-
 	writeSuccess(w, map[string]interface{}{
-		"fileName":   fileName,
-		"action":     action,
-		"size":       len(fileData),
-		"chunkSize":  h.Store.ChunkSize,
-		"chunkCount": len(chunks),
-		"chunks":     chunkDetail,
-		"replicas":   len(replicas) + 1,
+		"fileName": fileName, "action": action, "size": meta.Size, "chunkSize": h.Store.ChunkSize,
+		"chunkCount": len(chunks), "chunks": chunkDetail, "replicas": len(h.selectReplicas()) + 1,
 	})
+}
+
+// storeFile publishes a file version only after every chunk has reached its own
+// quorum. Older chunks stay readable while a new version is stored or committed.
+func (h *Handler) storeFile(ctx context.Context, name string, data io.Reader, editing bool) (statemachine.FileMeta, []storage.ChunkInfo, error) {
+	chunks, err := h.Store.SplitFile(name, data)
+	if err != nil {
+		return statemachine.FileMeta{}, nil, fmt.Errorf("read file chunks: %w", err)
+	}
+	if editing && len(chunks) == 0 {
+		return statemachine.FileMeta{}, nil, errEmptyEdit
+	}
+
+	now := time.Now().Unix()
+	meta := statemachine.FileMeta{
+		FileName: name, ChunkIDs: make([]string, 0, len(chunks)), ChunkLocs: make(map[string][]string),
+		CreatedAt: now, UpdatedAt: now,
+	}
+	targets := h.selectReplicas()
+	for _, chunk := range chunks {
+		if err := ctx.Err(); err != nil {
+			return statemachine.FileMeta{}, nil, err
+		}
+		if err := h.Store.StoreChunkDirect(chunk.ChunkID, chunk.Data); err != nil {
+			return statemachine.FileMeta{}, nil, fmt.Errorf("store local chunk: %w", err)
+		}
+		replicated := h.TxnCoord.ReplicateChunk(ctx, rand.Text(), chunk.ChunkID, chunk.Data, targets)
+		if replicated.Error != nil {
+			return statemachine.FileMeta{}, nil, replicated.Error
+		}
+		meta.ChunkIDs = append(meta.ChunkIDs, chunk.ChunkID)
+		meta.ChunkLocs[chunk.ChunkID] = append([]string{h.Addr}, replicated.SuccessNodes...)
+		meta.Size += int64(len(chunk.Data))
+	}
+
+	err = h.proposeCommand(ctx, statemachine.CmdPutFile, statemachine.PutFilePayload{FileMeta: meta, RequireExisting: editing})
+	return meta, chunks, err
 }
 
 func (h *Handler) handleDownload(w http.ResponseWriter, r *http.Request) {
@@ -346,40 +281,12 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	vars := mux.Vars(r)
-	fileName := vars["filename"]
-
-	fileMeta := h.SM.GetFile(fileName)
-	if fileMeta == nil {
-		writeError(w, http.StatusNotFound, fmt.Sprintf("File '%s' not found", fileName))
-		return
-	}
-
-	// Check if file is locked
-	if h.SM.IsLocked(fileName) {
-		writeError(w, http.StatusConflict, "File is locked by another client/node")
-		return
-	}
-
-	// Delete chunks locally
-	for _, chunkID := range fileMeta.ChunkIDs {
-		_ = h.Store.DeleteChunk(chunkID)
-	}
-
-	// Propose delete to Raft
-	cmd, err := statemachine.BuildCommand(statemachine.CmdDeleteFile, statemachine.DeleteFilePayload{FileName: fileName})
+	fileName := mux.Vars(r)["filename"]
+	err := h.proposeCommand(r.Context(), statemachine.CmdDeleteFile, statemachine.DeleteFilePayload{FileName: fileName})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "Failed to build command: "+err.Error())
+		writeOperationError(w, err)
 		return
 	}
-
-	_, _, err = h.Raft.Propose(cmd)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "Failed to propose: "+err.Error())
-		return
-	}
-
-	time.Sleep(300 * time.Millisecond)
 
 	h.Metrics.Inc("deletes")
 	writeSuccess(w, map[string]string{"fileName": fileName, "status": "deleted"})
@@ -490,109 +397,23 @@ func (h *Handler) handleFileEdit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	vars := mux.Vars(r)
-	fileName := vars["filename"]
-
-	// Check if file exists
-	existingMeta := h.SM.GetFile(fileName)
-	if existingMeta == nil {
-		writeError(w, http.StatusNotFound, fmt.Sprintf("File '%s' not found. Use POST /upload to create new files.", fileName))
+	fileName := mux.Vars(r)["filename"]
+	if h.SM.GetFile(fileName) == nil {
+		writeOperationError(w, statemachine.ErrFileMissing)
 		return
 	}
-
-	// Check if file is locked
 	if h.SM.IsLocked(fileName) {
-		writeError(w, http.StatusConflict, "File is locked by another client/node")
+		writeOperationError(w, statemachine.ErrFileLocked)
 		return
 	}
-
-	// Read new content from request body
-	newContent, err := io.ReadAll(r.Body)
+	meta, chunks, err := h.storeFile(r.Context(), fileName, r.Body, true)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "Failed to read request body: "+err.Error())
+		writeOperationError(w, err)
 		return
 	}
-
-	if len(newContent) == 0 {
-		writeError(w, http.StatusBadRequest, "Request body is empty. Send the new file content in the body.")
-		return
-	}
-
-	// Delete old chunks
-	for _, chunkID := range existingMeta.ChunkIDs {
-		_ = h.Store.DeleteChunk(chunkID)
-	}
-
-	// Split new content into chunks
-	chunks, err := h.Store.SplitFile(fileName, bytes.NewReader(newContent))
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "Failed to split file: "+err.Error())
-		return
-	}
-
-	// Store locally
-	for _, chunk := range chunks {
-		if err := h.Store.StoreChunkDirect(chunk.ChunkID, chunk.Data); err != nil {
-			writeError(w, http.StatusInternalServerError, "Failed to store chunk: "+err.Error())
-			return
-		}
-	}
-
-	// Replicate using quorum-based replication
-	replicas := h.selectReplicas()
-	chunkLocs := make(map[string][]string)
-	for _, chunk := range chunks {
-		txnID := fmt.Sprintf("txn-%s-%s-%d", fileName, chunk.ChunkID, time.Now().UnixNano())
-
-		// Start with local node (always has the chunk)
-		locs := []string{h.Addr}
-
-		if len(replicas) > 0 {
-			result := h.TxnCoord.ReplicateChunk(txnID, chunk.ChunkID, chunk.Data, replicas)
-			if result.Error != nil {
-				log.Printf("[API] Warning: quorum not reached for chunk %s: %v", chunk.ChunkID, result.Error)
-			}
-			// Only add nodes that actually stored the chunk
-			locs = append(locs, result.SuccessNodes...)
-		}
-
-		chunkLocs[chunk.ChunkID] = locs
-	}
-
-	chunkIDs := make([]string, len(chunks))
-	for i, c := range chunks {
-		chunkIDs[i] = c.ChunkID
-	}
-
-	fileMeta := statemachine.FileMeta{
-		FileName:  fileName,
-		ChunkIDs:  chunkIDs,
-		ChunkLocs: chunkLocs,
-		Size:      int64(len(newContent)),
-		CreatedAt: existingMeta.CreatedAt,
-		UpdatedAt: time.Now().Unix(),
-	}
-
-	cmd, err := statemachine.BuildCommand(statemachine.CmdPutFile, statemachine.PutFilePayload{FileMeta: fileMeta})
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "Failed to build command: "+err.Error())
-		return
-	}
-
-	_, _, err = h.Raft.Propose(cmd)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "Failed to propose: "+err.Error())
-		return
-	}
-
-	time.Sleep(500 * time.Millisecond)
-
 	h.Metrics.Inc("uploads")
 	writeSuccess(w, map[string]interface{}{
-		"fileName": fileName,
-		"size":     len(newContent),
-		"chunks":   len(chunks),
-		"status":   "updated",
+		"fileName": fileName, "size": meta.Size, "chunks": len(chunks), "status": "updated",
 	})
 }
 
@@ -677,29 +498,23 @@ func (h *Handler) handleFileInfo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleLock(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	fileName := vars["filename"]
-
-	// Check if file exists
+	fileName := mux.Vars(r)["filename"]
 	if h.SM.GetFile(fileName) == nil {
-		writeError(w, http.StatusNotFound, fmt.Sprintf("File '%s' not found", fileName))
+		writeOperationError(w, statemachine.ErrFileMissing)
 		return
 	}
-
-	// Use Ricart-Agrawala to acquire distributed lock
-	if err := h.LockCoord.RequestLock(fileName); err != nil {
-		writeError(w, http.StatusInternalServerError, "Failed to acquire lock: "+err.Error())
+	requestID, err := h.LockCoord.RequestLock(r.Context(), fileName)
+	if err != nil {
+		writeOperationError(w, err)
 		return
 	}
-
-	// Record in Raft
-	cmd, err := statemachine.BuildCommand(statemachine.CmdLockFile, statemachine.LockFilePayload{
-		FileName:  fileName,
-		NodeID:    h.NodeID,
-		Timestamp: time.Now().UnixNano(),
+	err = h.proposeCommand(r.Context(), statemachine.CmdLockFile, statemachine.LockFilePayload{
+		FileName: fileName, NodeID: h.NodeID, Timestamp: time.Now().UnixNano(), RequestID: requestID,
 	})
-	if err == nil {
-		h.proposeCommand(cmd)
+	if err != nil {
+		h.LockCoord.CancelReservation(fileName, requestID)
+		writeOperationError(w, err)
+		return
 	}
 
 	h.Metrics.Inc("locks_acquired")
@@ -707,106 +522,150 @@ func (h *Handler) handleLock(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleUnlock(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	fileName := vars["filename"]
-
-	if !h.LockCoord.IsHolding(fileName) {
-		// Check if another node holds it
-		if h.SM.IsLocked(fileName) {
-			lockInfo := h.SM.GetLock(fileName)
-			writeError(w, http.StatusConflict, fmt.Sprintf("File is locked by node %d — unlock from that node", lockInfo.Owner))
-		} else {
-			writeError(w, http.StatusBadRequest, "File is not locked")
+	fileName := mux.Vars(r)["filename"]
+	var requestID string
+	if info := h.SM.GetLock(fileName); info != nil {
+		if info.Owner != h.NodeID {
+			writeOperationError(w, statemachine.ErrNotLockOwner)
+			return
 		}
-		return
+		requestID = info.RequestID
+	} else {
+		requestID = h.LockCoord.Reservation(fileName)
+		if requestID == "" {
+			writeOperationError(w, statemachine.ErrNoLock)
+			return
+		}
 	}
 
-	h.LockCoord.ReleaseLock(fileName)
-
-	// Record in Raft
-	cmd, err := statemachine.BuildCommand(statemachine.CmdUnlockFile, statemachine.LockFilePayload{
-		FileName: fileName,
-		NodeID:   h.NodeID,
+	err := h.proposeCommand(r.Context(), statemachine.CmdUnlockFile, statemachine.LockFilePayload{
+		FileName: fileName, NodeID: h.NodeID, RequestID: requestID,
 	})
-	if err == nil {
-		h.proposeCommand(cmd)
+	if err != nil {
+		writeOperationError(w, err)
+		return
 	}
 
 	h.Metrics.Inc("locks_released")
 	writeSuccess(w, map[string]string{"fileName": fileName, "status": "unlocked"})
 }
 
-// proposeCommand proposes a command to Raft. If not leader, it forwards to the leader.
-func (h *Handler) proposeCommand(cmd []byte) {
+const commitTimeout = 4 * time.Second
+
+var errEmptyEdit = errors.New("request body is empty; send the updated file content")
+
+type remoteProposalError struct {
+	status  int
+	message string
+}
+
+func (err remoteProposalError) Error() string { return err.message }
+
+func writeOperationError(w http.ResponseWriter, err error) {
+	status := http.StatusInternalServerError
+	var remote remoteProposalError
+	switch {
+	case errors.As(err, &remote):
+		status = remote.status
+	case errors.Is(err, statemachine.ErrFileMissing):
+		status = http.StatusNotFound
+	case errors.Is(err, statemachine.ErrFileLocked), errors.Is(err, statemachine.ErrNotLockOwner),
+		errors.Is(err, statemachine.ErrLockChanged), errors.Is(err, lock.ErrAlreadyRequested), errors.Is(err, lock.ErrDeadlock):
+		status = http.StatusConflict
+	case errors.Is(err, statemachine.ErrNoLock), errors.Is(err, statemachine.ErrInvalidCommand), errors.Is(err, errEmptyEdit):
+		status = http.StatusBadRequest
+	case errors.Is(err, raft.ErrNotLeader), errors.Is(err, raft.ErrCommitUnknown), errors.Is(err, transaction.ErrNoQuorum),
+		errors.Is(err, lock.ErrUnavailable), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		status = http.StatusServiceUnavailable
+	}
+	writeError(w, status, err.Error())
+}
+
+// proposeCommand waits for a committed result locally or forwards it once to the leader.
+func (h *Handler) proposeCommand(ctx context.Context, command statemachine.CommandType, payload any) error {
+	cmd, err := statemachine.BuildCommand(command, payload)
+	if err != nil {
+		return err
+	}
 	if h.Raft.IsLeader() {
-		h.Raft.Propose(cmd)
-		time.Sleep(300 * time.Millisecond)
-		return
+		ctx, cancel := context.WithTimeout(ctx, commitTimeout)
+		defer cancel()
+		return h.Raft.Propose(ctx, cmd)
 	}
 
 	leader := h.Raft.GetLeaderAddr()
 	if leader == "" {
-		log.Printf("[API] Cannot propose command — no leader known")
-		return
+		return raft.ErrNotLeader
 	}
-
-	log.Printf("[API] Forwarding command proposal to leader %s", leader)
-	client := &http.Client{Timeout: 3 * time.Second}
-	url := fmt.Sprintf("http://%s/internal/raft/propose", leader)
-	resp, err := client.Post(url, "application/octet-stream", bytes.NewReader(cmd))
+	ctx, cancel := context.WithTimeout(ctx, commitTimeout+time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		fmt.Sprintf("http://%s/internal/raft/propose", leader), bytes.NewReader(cmd))
 	if err != nil {
-		log.Printf("[API] Failed to forward proposal: %v", err)
-		return
+		return err
 	}
-	resp.Body.Close()
-	time.Sleep(300 * time.Millisecond)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return raft.ErrCommitUnknown
+	}
+	defer resp.Body.Close()
+	var reply jsonResponse
+	if err := json.NewDecoder(resp.Body).Decode(&reply); err != nil {
+		return raft.ErrCommitUnknown
+	}
+	if resp.StatusCode == http.StatusOK && reply.Success {
+		return nil
+	}
+	if resp.StatusCode >= 400 && resp.StatusCode < 600 && reply.Error != "" {
+		return remoteProposalError{status: resp.StatusCode, message: reply.Error}
+	}
+	return raft.ErrCommitUnknown
 }
 
-// handleRaftPropose allows followers to push state machine commands to the Leader
+// handleRaftPropose lets a follower submit a metadata command to the leader.
 func (h *Handler) handleRaftPropose(w http.ResponseWriter, r *http.Request) {
-	if !h.Raft.IsLeader() {
-		writeError(w, http.StatusBadGateway, "I am not the leader")
+	var command json.RawMessage
+	if err := json.NewDecoder(r.Body).Decode(&command); err != nil {
+		writeOperationError(w, statemachine.ErrInvalidCommand)
 		return
 	}
-	cmdData, err := io.ReadAll(r.Body)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	ctx, cancel := context.WithTimeout(r.Context(), commitTimeout)
+	defer cancel()
+	if err := h.Raft.Propose(ctx, command); err != nil {
+		writeOperationError(w, err)
 		return
 	}
-	h.Raft.Propose(cmdData)
-	writeSuccess(w, map[string]string{"status": "proposed"})
+	writeSuccess(w, map[string]string{"status": "committed"})
 }
 
 // ---- Deadlock Edge Forwarding ----
 
 func (h *Handler) handleDeadlockEdge(w http.ResponseWriter, r *http.Request) {
-	if !h.Raft.IsLeader() {
-		writeError(w, http.StatusBadGateway, "I am not the leader")
-		return
-	}
-	var req struct {
-		Waiter int `json:"waiter"`
-		Holder int `json:"holder"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
-		h.Deadlock.AddEdge(req.Waiter, req.Holder)
-	}
-	writeSuccess(w, map[string]string{"status": "recorded"})
+	h.handleDeadlockUpdate(w, r, true)
 }
 
 func (h *Handler) handleDeadlockRemoveEdge(w http.ResponseWriter, r *http.Request) {
+	h.handleDeadlockUpdate(w, r, false)
+}
+
+func (h *Handler) handleDeadlockUpdate(w http.ResponseWriter, r *http.Request, add bool) {
 	if !h.Raft.IsLeader() {
-		writeError(w, http.StatusBadGateway, "I am not the leader")
+		writeOperationError(w, raft.ErrNotLeader)
 		return
 	}
-	var req struct {
-		Waiter int `json:"waiter"`
-		Holder int `json:"holder"`
+	var req lock.EdgeUpdate
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.RequestID == "" || req.Waiter <= 0 ||
+		req.Holder <= 0 || req.Waiter == req.Holder {
+		writeError(w, http.StatusBadRequest, "Invalid wait-for edge")
+		return
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
-		h.Deadlock.RemoveEdge(req.Waiter, req.Holder)
+	if add {
+		h.Deadlock.AddEdge(req.Waiter, req.Holder, req.RequestID)
+	} else {
+		h.Deadlock.RemoveEdge(req.Waiter, req.Holder, req.RequestID)
 	}
-	writeSuccess(w, map[string]string{"status": "removed"})
+	writeSuccess(w, nil)
 }
 
 // ---- Chunk Serving ----
@@ -960,14 +819,16 @@ func (h *Handler) handleTxnCommit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var err error
 	if req.Commit {
-		if err := h.Store.CommitChunk(req.TxnID, req.ChunkID); err != nil {
-			log.Printf("[API] Failed to commit chunk: %v", err)
-		}
+		err = h.Store.CommitChunk(req.TxnID, req.ChunkID)
 	} else {
-		if err := h.Store.RollbackChunk(req.TxnID, req.ChunkID); err != nil {
-			log.Printf("[API] Failed to rollback chunk: %v", err)
-		}
+		err = h.Store.RollbackChunk(req.TxnID, req.ChunkID)
+	}
+	if err != nil {
+		log.Printf("[API] Failed to apply chunk decision: %v", err)
+		writeError(w, http.StatusInternalServerError, "Failed to apply chunk decision")
+		return
 	}
 
 	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
@@ -979,6 +840,10 @@ func (h *Handler) handleLockRequest(w http.ResponseWriter, r *http.Request) {
 	var req lock.LockRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if req.RequestID == "" || req.FileName == "" || req.NodeID <= 0 || req.NodeID == h.NodeID {
+		writeError(w, http.StatusBadRequest, "Invalid lock request")
 		return
 	}
 	reply := h.LockCoord.HandleLockRequest(req)
@@ -1271,6 +1136,9 @@ func truncate(s string, maxLen int) string {
 
 // parseCommandSummary extracts a human-readable summary from a Raft log command.
 func parseCommandSummary(cmd json.RawMessage) string {
+	if string(cmd) == "null" {
+		return "NO_OP"
+	}
 	var parsed struct {
 		Type    string          `json:"type"`
 		Payload json.RawMessage `json:"payload"`

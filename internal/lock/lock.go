@@ -2,9 +2,11 @@ package lock
 
 import (
 	"bytes"
+	"context"
+	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"log"
 	"net"
 	"net/http"
 	"sync"
@@ -24,266 +26,242 @@ var lockClient = &http.Client{
 	},
 }
 
-// LockRequest represents a Ricart-Agrawala lock request message.
+// LockRequest represents a Ricart–Agrawala lock request message.
 type LockRequest struct {
 	NodeID    int    `json:"nodeId"`
 	FileName  string `json:"fileName"`
-	Timestamp int64  `json:"timestamp"` // Lamport clock value
+	Timestamp int64  `json:"timestamp"`
+	RequestID string `json:"requestId"`
 }
 
 // LockReply is the response to a lock request.
 type LockReply struct {
-	NodeID  int  `json:"nodeId"`
-	Granted bool `json:"granted"`
+	NodeID    int    `json:"nodeId"`
+	Granted   bool   `json:"granted"`
+	RequestID string `json:"requestId"`
 }
 
-// Coordinator implements the Ricart–Agrawala distributed mutual exclusion algorithm.
+var (
+	ErrAlreadyRequested = errors.New("this node already holds or is requesting the lock")
+	ErrUnavailable      = errors.New("every peer must grant permission to acquire the lock")
+	ErrDeadlock         = errors.New("lock request aborted by deadlock detector")
+)
+
+type pendingLock struct {
+	request LockRequest
+	grants  map[int]bool
+	waiting map[int]bool
+	done    chan struct{}
+	ready   bool
+	err     error
+}
+
+func (p *pendingLock) finish(err error) {
+	if !p.ready {
+		p.err, p.ready = err, true
+		close(p.done)
+	}
+}
+
+// Coordinator orders explicit file lock requests with Lamport timestamps.
 type Coordinator struct {
-	mu sync.Mutex
+	mu           sync.Mutex
+	nodeID       int
+	peers        []string
+	clock        int64
+	pending      map[string]*pendingLock
+	reservations map[string]string
+	committed    map[string]bool
+	deferred     map[string]map[int]LockRequest
 
-	NodeID int
-	Peers  []string // peer addresses
-
-	// Lamport logical clock
-	LamportClock int64
-
-	// Per-file state
-	requesting  map[string]bool          // are we requesting this file?
-	inCS        map[string]bool          // are we in the critical section for this file?
-	myTimestamp map[string]int64         // our request timestamp per file
-	deferred    map[string][]LockRequest // deferred replies per file
-	repliesRecv map[string]int           // count of replies received per file
-	replyCh     map[string]chan struct{} // signal when enough replies received
-	aborted     map[string]bool          // was this file's lock request aborted?
-
-	// Callback to get current Raft leader address for Deadlock WFG updates
+	// GetLeader returns the Raft leader to which wait-for graph updates should be sent.
 	GetLeader func() string
 }
 
-// NewCoordinator creates a new lock coordinator.
 func NewCoordinator(nodeID int, peers []string) *Coordinator {
 	return &Coordinator{
-		NodeID:       nodeID,
-		Peers:        peers,
-		LamportClock: 0,
-		requesting:   make(map[string]bool),
-		inCS:         make(map[string]bool),
-		myTimestamp:  make(map[string]int64),
-		deferred:     make(map[string][]LockRequest),
-		repliesRecv:  make(map[string]int),
-		replyCh:      make(map[string]chan struct{}),
-		aborted:      make(map[string]bool),
+		nodeID: nodeID, peers: peers, clock: time.Now().UnixNano(),
+		pending: make(map[string]*pendingLock), reservations: make(map[string]string),
+		committed: make(map[string]bool), deferred: make(map[string]map[int]LockRequest),
 	}
 }
 
-// RequestLock acquires the distributed lock for a file using Ricart-Agrawala.
-// Blocks until the lock is acquired or timeout.
-func (c *Coordinator) RequestLock(fileName string) error {
+// RequestLock reserves the lock after every configured peer grants permission.
+// The reservation is held until Raft applies the lock or the caller cancels it.
+func (c *Coordinator) RequestLock(ctx context.Context, fileName string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
 	c.mu.Lock()
-	c.LamportClock++
-	ts := c.LamportClock
-	c.requesting[fileName] = true
-	c.aborted[fileName] = false
-	c.myTimestamp[fileName] = ts
-	c.repliesRecv[fileName] = 0
-	ch := make(chan struct{}, 1)
-	c.replyCh[fileName] = ch
+	if c.pending[fileName] != nil || c.reservations[fileName] != "" || c.committed[fileName] {
+		c.mu.Unlock()
+		return "", ErrAlreadyRequested
+	}
+	c.clock++
+	pending := &pendingLock{
+		request: LockRequest{NodeID: c.nodeID, FileName: fileName, Timestamp: c.clock, RequestID: rand.Text()},
+		grants:  make(map[int]bool), waiting: make(map[int]bool), done: make(chan struct{}),
+	}
+	c.pending[fileName] = pending
+	if len(c.peers) == 0 {
+		pending.finish(nil)
+	}
 	c.mu.Unlock()
 
-	log.Printf("[Lock %d] Requesting lock for %s (ts=%d)", c.NodeID, fileName, ts)
-
-	req := LockRequest{
-		NodeID:    c.NodeID,
-		FileName:  fileName,
-		Timestamp: ts,
+	for _, peer := range c.peers {
+		go c.sendLockRequest(ctx, peer, pending.request)
 	}
-
-	// Broadcast REQUEST to all peers
-	var wg sync.WaitGroup
-	for _, peer := range c.Peers {
-		wg.Add(1)
-		go func(peer string) {
-			defer wg.Done()
-			c.sendLockRequest(peer, req)
-		}(peer)
-	}
-
-	// Wait for all requests to be sent (or timeout)
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
 	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
+	case <-pending.done:
+	case <-ctx.Done():
 	}
 
-	// Wait for replies from all peers
-	needed := len(c.Peers)
-	if needed == 0 {
-		// No peers, we can directly enter CS
-		c.mu.Lock()
-		c.inCS[fileName] = true
-		c.requesting[fileName] = false
-		c.mu.Unlock()
-		return nil
+	c.mu.Lock()
+	delete(c.pending, fileName)
+	err := pending.err
+	if ctx.Err() != nil {
+		err = fmt.Errorf("%w: %v", ErrUnavailable, ctx.Err())
 	}
+	if err == nil {
+		c.reservations[fileName] = pending.request.RequestID
+	}
+	c.replyIfAvailable(fileName)
+	c.mu.Unlock()
 
-	select {
-	case <-ch:
-		c.mu.Lock()
-		// Check if we were aborted by the deadlock detector
-		if c.aborted[fileName] {
-			c.requesting[fileName] = false
-			delete(c.aborted, fileName)
-			c.mu.Unlock()
-			return fmt.Errorf("lock request for %s aborted by deadlock detector", fileName)
+	for holder := range pending.waiting {
+		go c.sendEdgeUpdate(pending.request, holder, false)
+	}
+	if err != nil {
+		return "", err
+	}
+	return pending.request.RequestID, nil
+}
+
+// CancelReservation releases a failed proposal's local reservation.
+func (c *Coordinator) CancelReservation(fileName, requestID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.reservations[fileName] == requestID {
+		delete(c.reservations, fileName)
+		c.replyIfAvailable(fileName)
+	}
+}
+
+// ObserveLock tracks committed lock state, including locks replayed at startup.
+func (c *Coordinator) ObserveLock(fileName string, owner int, requestID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if owner == c.nodeID {
+		c.committed[fileName] = true
+		if c.reservations[fileName] == requestID {
+			delete(c.reservations, fileName)
 		}
-		c.inCS[fileName] = true
-		c.requesting[fileName] = false
-		c.mu.Unlock()
-		log.Printf("[Lock %d] Acquired lock for %s", c.NodeID, fileName)
-		return nil
-	case <-time.After(10 * time.Second):
-		c.mu.Lock()
-		c.requesting[fileName] = false
-		delete(c.replyCh, fileName)
-		delete(c.aborted, fileName)
-		c.mu.Unlock()
-		return fmt.Errorf("lock acquisition timeout for %s", fileName)
+	} else {
+		delete(c.committed, fileName)
 	}
+	c.replyIfAvailable(fileName)
 }
 
-// ReleaseLock releases the distributed lock and sends deferred replies.
-func (c *Coordinator) ReleaseLock(fileName string) {
+// Reservation returns a request ID when its committed metadata may still be catching up.
+func (c *Coordinator) Reservation(fileName string) string {
 	c.mu.Lock()
-	c.inCS[fileName] = false
-	deferred := c.deferred[fileName]
-	c.deferred[fileName] = nil
-	c.mu.Unlock()
-
-	log.Printf("[Lock %d] Released lock for %s, sending %d deferred replies", c.NodeID, fileName, len(deferred))
-
-	// Send deferred replies
-	for _, req := range deferred {
-		go c.sendReplyTo(req)
-	}
+	defer c.mu.Unlock()
+	return c.reservations[fileName]
 }
 
-// HandleLockRequest processes an incoming lock request from another node.
+// replyIfAvailable runs with c.mu held.
+func (c *Coordinator) replyIfAvailable(fileName string) {
+	if c.pending[fileName] != nil || c.reservations[fileName] != "" || c.committed[fileName] {
+		return
+	}
+	for _, request := range c.deferred[fileName] {
+		go c.sendReplyTo(request)
+	}
+	delete(c.deferred, fileName)
+}
+
 func (c *Coordinator) HandleLockRequest(req LockRequest) LockReply {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
-	// Update Lamport clock
-	if req.Timestamp > c.LamportClock {
-		c.LamportClock = req.Timestamp
-	}
-	c.LamportClock++
-
+	c.clock = max(c.clock, req.Timestamp) + 1
 	fileName := req.FileName
-
-	// If we're in CS or we're requesting with higher priority, defer the reply
-	if c.inCS[fileName] ||
-		(c.requesting[fileName] && c.hasHigherPriority(fileName, req)) {
-		c.deferred[fileName] = append(c.deferred[fileName], req)
-		log.Printf("[Lock %d] Deferred reply to node %d for %s", c.NodeID, req.NodeID, fileName)
-		return LockReply{NodeID: c.NodeID, Granted: false}
+	pending := c.pending[fileName]
+	higherPriority := pending != nil && (pending.request.Timestamp < req.Timestamp ||
+		(pending.request.Timestamp == req.Timestamp && c.nodeID < req.NodeID))
+	held := c.reservations[fileName] != "" || c.committed[fileName]
+	if held || higherPriority {
+		if c.deferred[fileName] == nil {
+			c.deferred[fileName] = make(map[int]LockRequest)
+		}
+		if earlier := c.deferred[fileName][req.NodeID]; earlier.Timestamp <= req.Timestamp {
+			c.deferred[fileName][req.NodeID] = req
+		}
 	}
-
-	// Otherwise, immediately grant
-	return LockReply{NodeID: c.NodeID, Granted: true}
+	return LockReply{NodeID: c.nodeID, RequestID: req.RequestID, Granted: !held && !higherPriority}
 }
 
-// HandleLockReply processes an incoming lock reply.
 func (c *Coordinator) HandleLockReply(reply LockReply, fileName string) {
 	c.mu.Lock()
-
-	if !c.requesting[fileName] {
+	pending := c.pending[fileName]
+	if pending == nil || pending.request.RequestID != reply.RequestID ||
+		!reply.Granted || reply.NodeID <= 0 || reply.NodeID == c.nodeID {
 		c.mu.Unlock()
 		return
 	}
-
-	c.repliesRecv[fileName]++
-	count := c.repliesRecv[fileName]
-	needed := len(c.Peers)
-
-	// Track edge removal info before unlocking
-	shouldRemoveEdge := reply.Granted && reply.NodeID != 0
-	edgeHolder := reply.NodeID
-
-	if count >= needed {
-		log.Printf("[Lock %d] All replies received for %s — entering critical section", c.NodeID, fileName)
-		if ch, ok := c.replyCh[fileName]; ok {
-			select {
-			case ch <- struct{}{}:
-			default:
-			}
-		}
+	pending.grants[reply.NodeID] = true
+	wasWaiting := pending.waiting[reply.NodeID]
+	delete(pending.waiting, reply.NodeID)
+	if len(pending.grants) == len(c.peers) {
+		pending.finish(nil)
 	}
 	c.mu.Unlock()
 
-	// Send edge update outside the lock to avoid mutex deadlock during HTTP call
-	if shouldRemoveEdge {
-		c.sendEdgeUpdate(c.NodeID, edgeHolder, false)
+	if wasWaiting {
+		go c.sendEdgeUpdate(pending.request, reply.NodeID, false)
 	}
 }
 
-// hasHigherPriority returns true if we (this node) have higher priority than the requester.
-// Lower timestamp = higher priority. Break ties with lower node ID.
-func (c *Coordinator) hasHigherPriority(fileName string, req LockRequest) bool {
-	myTs := c.myTimestamp[fileName]
-	if myTs < req.Timestamp {
-		return true
-	}
-	if myTs == req.Timestamp && c.NodeID < req.NodeID {
-		return true
-	}
-	return false
-}
-
-// IsHolding returns true if this node holds the lock for the given file.
-func (c *Coordinator) IsHolding(fileName string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.inCS[fileName]
-}
-
-// ---- HTTP RPC helpers ----
-
-func (c *Coordinator) sendLockRequest(peer string, req LockRequest) {
-	data, err := json.Marshal(req)
-	if err != nil {
-		return
-	}
-	url := fmt.Sprintf("http://%s/internal/lock/request", peer)
-	resp, err := lockClient.Post(url, "application/json", bytes.NewReader(data))
-	if err != nil {
-		log.Printf("[Lock %d] Failed to send lock request to %s: %v", c.NodeID, peer, err)
-		// If peer is unreachable, count it as a reply to avoid blocking
-		c.HandleLockReply(LockReply{Granted: true}, req.FileName)
-		return
-	}
-	defer resp.Body.Close()
-
+func (c *Coordinator) sendLockRequest(ctx context.Context, peer string, req LockRequest) {
 	var reply LockReply
-	if err := json.NewDecoder(resp.Body).Decode(&reply); err != nil {
-		log.Printf("[Lock %d] Failed to decode lock reply from %s: %v", c.NodeID, peer, err)
-		// Count as granted if we can't decode
-		c.HandleLockReply(LockReply{Granted: true}, req.FileName)
+	err := post(ctx, peer, "lock/request", req, &reply)
+	if err != nil || reply.NodeID <= 0 || reply.NodeID == c.nodeID || reply.RequestID != req.RequestID {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if pending := c.pending[req.FileName]; pending != nil && pending.request.RequestID == req.RequestID {
+			pending.finish(fmt.Errorf("%w: no valid reply from %s", ErrUnavailable, peer))
+		}
 		return
 	}
-
 	if reply.Granted {
 		c.HandleLockReply(reply, req.FileName)
-	} else {
-		log.Printf("[Lock %d] Peer %s deferred us for %s — waiting for release", c.NodeID, peer, req.FileName)
-		c.sendEdgeUpdate(c.NodeID, reply.NodeID, true) // Add edge: We are waiting for them
+		return
+	}
+
+	c.mu.Lock()
+	pending := c.pending[req.FileName]
+	if pending == nil || pending.request.RequestID != req.RequestID || pending.grants[reply.NodeID] {
+		c.mu.Unlock()
+		return
+	}
+	pending.waiting[reply.NodeID] = true
+	c.mu.Unlock()
+
+	c.sendEdgeUpdate(req, reply.NodeID, true)
+	c.mu.Lock()
+	resolved := c.pending[req.FileName] != pending || !pending.waiting[reply.NodeID]
+	c.mu.Unlock()
+	if resolved {
+		c.sendEdgeUpdate(req, reply.NodeID, false)
 	}
 }
 
-func (c *Coordinator) sendEdgeUpdate(waiter, holder int, isAdd bool) {
+type EdgeUpdate struct {
+	Waiter    int    `json:"waiter"`
+	Holder    int    `json:"holder"`
+	RequestID string `json:"requestId"`
+}
+
+func (c *Coordinator) sendEdgeUpdate(req LockRequest, holder int, add bool) {
 	if c.GetLeader == nil {
 		return
 	}
@@ -291,60 +269,58 @@ func (c *Coordinator) sendEdgeUpdate(waiter, holder int, isAdd bool) {
 	if leader == "" {
 		return
 	}
-	endpoint := "remove"
-	if isAdd {
-		endpoint = "edge"
+	endpoint := "deadlock/remove"
+	if add {
+		endpoint = "deadlock/edge"
 	}
-	url := fmt.Sprintf("http://%s/internal/deadlock/%s", leader, endpoint)
-	data, _ := json.Marshal(map[string]int{"waiter": waiter, "holder": holder})
-	resp, err := lockClient.Post(url, "application/json", bytes.NewReader(data))
-	if err == nil {
-		resp.Body.Close()
-	}
+	_ = post(context.Background(), leader, endpoint,
+		EdgeUpdate{Waiter: req.NodeID, Holder: holder, RequestID: req.RequestID}, nil)
 }
 
 func (c *Coordinator) sendReplyTo(req LockRequest) {
-	// Find peer address for the requesting node — we'll look it up by broadcasting
-	// In practice, we need a mapping from nodeID to address
-	// For now, we send to all peers and they filter by nodeID
-	reply := LockReply{NodeID: c.NodeID, Granted: true}
-	data, err := json.Marshal(map[string]interface{}{
-		"reply":        reply,
-		"fileName":     req.FileName,
-		"targetNodeId": req.NodeID,
-	})
-	if err != nil {
-		return
+	message := struct {
+		Reply        LockReply `json:"reply"`
+		FileName     string    `json:"fileName"`
+		TargetNodeID int       `json:"targetNodeId"`
+	}{
+		Reply:    LockReply{NodeID: c.nodeID, Granted: true, RequestID: req.RequestID},
+		FileName: req.FileName, TargetNodeID: req.NodeID,
 	}
-
-	for _, peer := range c.Peers {
-		url := fmt.Sprintf("http://%s/internal/lock/reply", peer)
-		resp, err := lockClient.Post(url, "application/json", bytes.NewReader(data))
-		if err != nil {
-			continue
-		}
-		resp.Body.Close()
+	for _, peer := range c.peers {
+		go post(context.Background(), peer, "lock/reply", message, nil)
 	}
 }
 
-// HandleAbort forcefully aborts all pending lock requests due to deadlock detection.
+// HandleAbort cancels pending requests and leaves previously committed locks held.
 func (c *Coordinator) HandleAbort() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
-	for fileName, isRequesting := range c.requesting {
-		if isRequesting {
-			log.Printf("[Lock %d] ABORTED lock request for %s by Deadlock Detector!", c.NodeID, fileName)
-			c.aborted[fileName] = true
-			c.requesting[fileName] = false
-			if ch, ok := c.replyCh[fileName]; ok {
-				// Safely signal (don't close — avoids panic if multiple aborts fire)
-				select {
-				case ch <- struct{}{}:
-				default:
-				}
-				delete(c.replyCh, fileName)
-			}
-		}
+	for _, pending := range c.pending {
+		pending.finish(ErrDeadlock)
 	}
+}
+
+func post(ctx context.Context, peer, action string, value, reply any) error {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	url := fmt.Sprintf("http://%s/internal/%s", peer, action)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := lockClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	if reply != nil {
+		return json.NewDecoder(resp.Body).Decode(reply)
+	}
+	return nil
 }

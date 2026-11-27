@@ -2,7 +2,9 @@ package transaction
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -23,15 +25,6 @@ var txnClient = &http.Client{
 		}).DialContext,
 	},
 }
-
-// TxnPhase represents the current phase of a replication transaction.
-type TxnPhase string
-
-const (
-	PhasePrepare TxnPhase = "PREPARE"
-	PhaseCommit  TxnPhase = "COMMIT"
-	PhaseAbort   TxnPhase = "ABORT"
-)
 
 // PrepareRequest is sent to participants in Phase 1.
 type PrepareRequest struct {
@@ -58,8 +51,8 @@ type CommitRequest struct {
 // ReplicationResult contains the outcome of a quorum-based replication.
 type ReplicationResult struct {
 	SuccessNodes []string // nodes that voted YES and were committed
-	FailedNodes  []string // nodes that failed or voted NO
-	Error        error    // non-nil only if quorum was NOT reached
+	FailedNodes  []string // nodes without a confirmed commit
+	Error        error
 }
 
 // Coordinator manages quorum-based replication transactions.
@@ -76,182 +69,169 @@ func NewCoordinator() *Coordinator {
 	return &Coordinator{}
 }
 
-// ReplicateChunk runs quorum-based replication to store a chunk on the given set of nodes.
-// Returns a ReplicationResult indicating which nodes succeeded.
-// The replication succeeds if a majority (quorum) of replicas confirm.
-func (tc *Coordinator) ReplicateChunk(txnID, chunkID string, data []byte, replicas []string) ReplicationResult {
-	log.Printf("[Replication] Starting transaction %s for chunk %s -> replicas: %v", txnID, chunkID, replicas)
+// Give other healthy peers a short chance to finish after quorum is confirmed.
+const replicaGrace = 200 * time.Millisecond
 
-	// Phase 1: Prepare — send chunk data to all replicas
-	votes := make([]PrepareReply, 0, len(replicas))
-	var voteMu sync.Mutex
-	var wg sync.WaitGroup
+type replicaEvent struct {
+	index     int
+	prepared  bool
+	committed bool
+}
 
-	for _, replica := range replicas {
-		wg.Add(1)
-		go func(replica string) {
-			defer wg.Done()
-			reply, err := sendPrepare(replica, PrepareRequest{
-				TxnID:   txnID,
-				ChunkID: chunkID,
-				Data:    data,
-			})
-			voteMu.Lock()
-			defer voteMu.Unlock()
-			if err != nil {
-				log.Printf("[Replication] Prepare failed for %s: %v", replica, err)
-				votes = append(votes, PrepareReply{TxnID: txnID, ChunkID: chunkID, Vote: false, NodeAddr: replica})
-			} else {
-				votes = append(votes, reply)
+// ReplicateChunk starts the commit phase once enough peers prepare. The caller
+// has already stored a durable local copy and can count it toward the quorum.
+func (tc *Coordinator) ReplicateChunk(ctx context.Context, txnID, chunkID string, data []byte, replicas []string) ReplicationResult {
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	quorum := (len(replicas)+1)/2 + 1
+	events := make(chan replicaEvent, 2*len(replicas))
+	commit := make(chan struct{})
+	request := PrepareRequest{TxnID: txnID, ChunkID: chunkID, Data: data}
+	for i, peer := range replicas {
+		go replicateToPeer(workCtx, peer, i, request, commit, events)
+	}
+
+	prepared, copies, pending := 1, 1, len(replicas)
+	confirmed := make([]bool, len(replicas))
+	var grace <-chan time.Time
+collect:
+	for pending > 0 && copies+pending >= quorum {
+		select {
+		case event := <-events:
+			if event.prepared {
+				prepared++
+				if prepared == quorum {
+					close(commit)
+				}
+				continue
 			}
-		}(replica)
+			pending--
+			if event.committed {
+				confirmed[event.index] = true
+				copies++
+				if copies == quorum && pending > 0 {
+					timer := time.NewTimer(replicaGrace)
+					defer timer.Stop()
+					grace = timer.C
+				}
+			}
+		case <-grace:
+			break collect
+		case <-ctx.Done():
+			break collect
+		}
 	}
 
-	// Wait with timeout
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		log.Printf("[Replication] Prepare phase timed out for txn %s", txnID)
-	}
-
-	// Separate nodes into success and failure lists
-	var successNodes []string
-	var failedNodes []string
-
-	voteMu.Lock()
-	for _, v := range votes {
-		if v.Vote {
-			successNodes = append(successNodes, v.NodeAddr)
+	var result ReplicationResult
+	for i, peer := range replicas {
+		if confirmed[i] {
+			result.SuccessNodes = append(result.SuccessNodes, peer)
 		} else {
-			failedNodes = append(failedNodes, v.NodeAddr)
-		}
-	}
-	// Any replicas that didn't respond at all count as failed
-	respondedAddrs := make(map[string]bool)
-	for _, v := range votes {
-		respondedAddrs[v.NodeAddr] = true
-	}
-	for _, replica := range replicas {
-		if !respondedAddrs[replica] {
-			failedNodes = append(failedNodes, replica)
-		}
-	}
-	voteMu.Unlock()
-
-	// Quorum check: need majority of ALL replicas to succeed.
-	// We assume the local node (the leader initiating this) ALWAYS has a copy,
-	// so total replicas involved is len(replicas) + 1.
-	totalReplicas := len(replicas) + 1
-	quorum := totalReplicas/2 + 1
-
-	// Since the local node is already successful, we need (quorum - 1) remote successes.
-	requiredRemoteSuccesses := quorum - 1
-
-	// Phase 2: Commit successful nodes, Abort failed nodes
-	if len(successNodes) >= requiredRemoteSuccesses {
-		log.Printf("[Replication] Quorum reached for txn %s (%d/%d nodes) — committing successful nodes",
-			txnID, len(successNodes), len(replicas))
-
-		// Commit only the nodes that voted YES
-		tc.sendDecisionToNodes(txnID, chunkID, successNodes, true)
-		// Abort the nodes that voted NO (clean up their temp files)
-		if len(failedNodes) > 0 {
-			tc.sendDecisionToNodes(txnID, chunkID, failedNodes, false)
-			log.Printf("[Replication] Rolled back %d failed nodes for txn %s", len(failedNodes), txnID)
-		}
-
-		tc.mu.Lock()
-		tc.ReplicationsSucceeded++
-		tc.mu.Unlock()
-
-		return ReplicationResult{
-			SuccessNodes: successNodes,
-			FailedNodes:  failedNodes,
-			Error:        nil,
+			result.FailedNodes = append(result.FailedNodes, peer)
 		}
 	}
 
-	// Quorum NOT reached — abort everything
-	log.Printf("[Replication] Quorum NOT reached for txn %s (%d/%d remote nodes succeeded, needed %d) — aborting all",
-		txnID, len(successNodes), len(replicas), requiredRemoteSuccesses)
-	allNodes := append(successNodes, failedNodes...)
-	tc.sendDecisionToNodes(txnID, chunkID, allNodes, false)
-
+	result.Error = ctx.Err()
+	if result.Error == nil && copies < quorum {
+		result.Error = fmt.Errorf("%w: %d of %d copies confirmed, need %d", ErrNoQuorum, copies, len(replicas)+1, quorum)
+	}
 	tc.mu.Lock()
-	tc.ReplicationsFailed++
-	tc.mu.Unlock()
-
-	return ReplicationResult{
-		SuccessNodes: nil,
-		FailedNodes:  replicas,
-		Error:        fmt.Errorf("quorum not reached: only %d/%d remote replicas succeeded (need %d for total quorum of %d)", len(successNodes), len(replicas), requiredRemoteSuccesses, quorum),
+	defer tc.mu.Unlock()
+	if result.Error != nil {
+		tc.ReplicationsFailed++
+	} else {
+		tc.ReplicationsSucceeded++
 	}
+	return result
 }
 
-// sendDecisionToNodes sends commit or abort to a specific list of nodes.
-func (tc *Coordinator) sendDecisionToNodes(txnID, chunkID string, nodes []string, commit bool) {
-	var wg sync.WaitGroup
-	for _, node := range nodes {
-		wg.Add(1)
-		go func(node string) {
-			defer wg.Done()
-			sendCommit(node, CommitRequest{
-				TxnID:   txnID,
-				ChunkID: chunkID,
-				Commit:  commit,
-			})
-		}(node)
-	}
-
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
+func replicateToPeer(ctx context.Context, peer string, index int, request PrepareRequest, commit <-chan struct{}, events chan<- replicaEvent) {
+	decision := CommitRequest{TxnID: request.TxnID, ChunkID: request.ChunkID}
+	confirmed := false
+	defer func() {
+		events <- replicaEvent{index: index, committed: confirmed}
+		if !confirmed {
+			// Cleanup is best effort. The HTTP client bounds its runtime, and the
+			// foreground write does not wait for an unreachable peer to abort.
+			decision.Commit = false
+			_ = sendDecision(context.WithoutCancel(ctx), peer, decision)
+		}
 	}()
 
+	reply, err := sendPrepare(ctx, peer, request)
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Printf("[Replication] Prepare on %s: %v", peer, err)
+		}
+		return
+	}
+	if !reply.Vote || reply.TxnID != request.TxnID || reply.ChunkID != request.ChunkID {
+		return
+	}
+	events <- replicaEvent{index: index, prepared: true}
+
 	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-commit:
+		decision.Commit = true
+		err := sendDecision(ctx, peer, decision)
+		if err != nil && ctx.Err() == nil {
+			log.Printf("[Replication] Commit on %s: %v", peer, err)
+		}
+		confirmed = err == nil
+	case <-ctx.Done():
 	}
 }
 
-// ---- HTTP helpers ----
+var ErrNoQuorum = errors.New("chunk replication quorum unavailable")
 
-func sendPrepare(peer string, req PrepareRequest) (PrepareReply, error) {
-	data, err := json.Marshal(req)
-	if err != nil {
-		return PrepareReply{}, err
-	}
-	url := fmt.Sprintf("http://%s/transaction/prepare", peer)
-	resp, err := txnClient.Post(url, "application/json", bytes.NewReader(data))
+func sendPrepare(ctx context.Context, peer string, req PrepareRequest) (PrepareReply, error) {
+	resp, err := post(ctx, peer, "prepare", req)
 	if err != nil {
 		return PrepareReply{}, err
 	}
 	defer resp.Body.Close()
-
 	var reply PrepareReply
-	if err := json.NewDecoder(resp.Body).Decode(&reply); err != nil {
-		return PrepareReply{}, err
-	}
-	return reply, nil
+	err = json.NewDecoder(resp.Body).Decode(&reply)
+	return reply, err
 }
 
-func sendCommit(peer string, req CommitRequest) {
-	data, err := json.Marshal(req)
+func sendDecision(ctx context.Context, peer string, req CommitRequest) error {
+	resp, err := post(ctx, peer, "commit", req)
 	if err != nil {
-		return
+		return err
 	}
-	url := fmt.Sprintf("http://%s/transaction/commit", peer)
-	resp, err := txnClient.Post(url, "application/json", bytes.NewReader(data))
+	defer resp.Body.Close()
+	var reply struct {
+		Status string `json:"status"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&reply); err != nil {
+		return err
+	}
+	if reply.Status != "ok" {
+		return fmt.Errorf("chunk decision not acknowledged")
+	}
+	return nil
+}
+
+func post(ctx context.Context, peer, action string, value any) (*http.Response, error) {
+	data, err := json.Marshal(value)
 	if err != nil {
-		log.Printf("[Replication] Failed to send commit/abort to %s: %v", peer, err)
-		return
+		return nil, err
 	}
-	resp.Body.Close()
+	url := fmt.Sprintf("http://%s/transaction/%s", peer, action)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := txnClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return resp, nil
 }

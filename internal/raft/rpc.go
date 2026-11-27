@@ -27,6 +27,7 @@ type AppendEntriesArgs struct {
 
 // AppendEntriesReply is the reply struct for the AppendEntries RPC.
 type AppendEntriesReply struct {
-	Term    int  `json:"term"`
-	Success bool `json:"success"`
+	ConflictIndex int  `json:"conflictIndex,omitempty"`
+	Term          int  `json:"term"`
+	Success       bool `json:"success"`
 }

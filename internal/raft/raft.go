@@ -2,12 +2,15 @@ package raft
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math/rand"
 	"net"
 	"net/http"
+	"path/filepath"
 	"sync"
 	"time"
 )
@@ -48,7 +51,12 @@ func (r Role) String() string {
 }
 
 // ApplyFunc is called when a committed log entry should be applied to the state machine.
-type ApplyFunc func(entry LogEntry)
+type ApplyFunc func(entry LogEntry) error
+
+var (
+	ErrNotLeader     = errors.New("no writable Raft leader")
+	ErrCommitUnknown = errors.New("metadata commit not confirmed; check the file state before retrying")
+)
 
 // RaftNode is the core Raft consensus engine.
 type RaftNode struct {
@@ -75,12 +83,13 @@ type RaftNode struct {
 	NextIndex  map[string]int // peer -> next log index to send
 	MatchIndex map[string]int // peer -> highest replicated index
 
-	// Channels & timers
-	applyCh         chan LogEntry
+	statePath       string
+	storageFailed   bool
+	waiters         map[int]chan error
+	replicating     map[string]int
 	applyFunc       ApplyFunc
 	lastContact     time.Time
 	electionTimeout time.Duration
-	heartbeatTimer  *time.Ticker
 	stopCh          chan struct{}
 
 	// Metrics
@@ -89,45 +98,47 @@ type RaftNode struct {
 }
 
 // NewRaftNode creates a new Raft node. selfAddr is this node's "host:port" for peers to reach it.
-func NewRaftNode(id int, peers []string, selfAddr string, applyFunc ApplyFunc) *RaftNode {
+func NewRaftNode(id int, peers []string, selfAddr, dataDir string, applyFunc ApplyFunc) (*RaftNode, error) {
 	rn := &RaftNode{
 		ID:          id,
 		Peers:       peers,
 		SelfAddr:    selfAddr,
-		CurrentTerm: 0,
 		VotedFor:    -1,
 		Log:         NewLog(),
 		Role:        Follower,
-		CommitIndex: 0,
-		LastApplied: 0,
 		LeaderID:    -1,
 		NextIndex:   make(map[string]int),
 		MatchIndex:  make(map[string]int),
-		applyCh:     make(chan LogEntry, 256),
+		statePath:   filepath.Join(dataDir, "raft-state.json"),
+		waiters:     make(map[int]chan error),
+		replicating: make(map[string]int),
 		applyFunc:   applyFunc,
 		stopCh:      make(chan struct{}),
 	}
-	return rn
+	if err := rn.load(); err != nil {
+		return nil, fmt.Errorf("load Raft state: %w", err)
+	}
+	return rn, nil
 }
 
-// Start begins the Raft event loops.
+// Start begins the Raft election and replication loops.
 func (rn *RaftNode) Start() {
 	rn.mu.Lock()
-	rn.electionTimeout = rn.randomElectionTimeout()
-	rn.lastContact = time.Now()
+	rn.resetElectionTimer()
+	term := rn.CurrentTerm
 	rn.mu.Unlock()
 
+	log.Printf("[Raft %d] Started as Follower, term=%d", rn.ID, term)
 	go rn.electionLoop()
-	go rn.applyLoop()
-	log.Printf("[Raft %d] Started as Follower, term=%d", rn.ID, rn.CurrentTerm)
+	go rn.heartbeatLoop()
 }
 
-// Stop gracefully stops the Raft node.
+// Stop stops new elections and proposals and releases any pending callers.
 func (rn *RaftNode) Stop() {
+	rn.mu.Lock()
+	defer rn.mu.Unlock()
 	close(rn.stopCh)
-	if rn.heartbeatTimer != nil {
-		rn.heartbeatTimer.Stop()
-	}
+	rn.loseLeadership()
 }
 
 // GetRole returns the current role.
@@ -185,28 +196,46 @@ func (rn *RaftNode) IsLeader() bool {
 	return rn.Role == Leader
 }
 
-// Propose submits a new command to the Raft log (leader only).
-// Returns the log index and term, or error if not leader.
-func (rn *RaftNode) Propose(command json.RawMessage) (int, int, error) {
+// Propose waits for the leader to durably commit and apply this specific command.
+func (rn *RaftNode) Propose(ctx context.Context, command json.RawMessage) error {
 	rn.mu.Lock()
-	defer rn.mu.Unlock()
-
-	if rn.Role != Leader {
-		return 0, 0, fmt.Errorf("not the leader")
+	if rn.Role != Leader || rn.storageFailed {
+		rn.mu.Unlock()
+		return ErrNotLeader
+	}
+	if err := ctx.Err(); err != nil {
+		rn.mu.Unlock()
+		return err
 	}
 
-	entry := LogEntry{
-		Term:    rn.CurrentTerm,
-		Index:   rn.Log.LastIndex() + 1,
-		Command: command,
+	index := rn.Log.LastIndex() + 1
+	rn.Log.Append(LogEntry{Term: rn.CurrentTerm, Index: index, Command: command})
+	if !rn.persist() {
+		rn.mu.Unlock()
+		return ErrCommitUnknown
 	}
-	rn.Log.Append(entry)
-	log.Printf("[Raft %d] Leader appended entry index=%d term=%d", rn.ID, entry.Index, entry.Term)
+	result := make(chan error, 1)
+	rn.waiters[index] = result
+	rn.advanceCommitIndex()
+	rn.mu.Unlock()
+	rn.replicateToAll()
 
-	// Immediately replicate
-	go rn.replicateToAll()
-
-	return entry.Index, entry.Term, nil
+	select {
+	case err := <-result:
+		return err
+	case <-ctx.Done():
+		rn.mu.Lock()
+		defer rn.mu.Unlock()
+		select {
+		case err := <-result:
+			return err
+		default:
+			if rn.waiters[index] == result {
+				delete(rn.waiters, index)
+			}
+			return ErrCommitUnknown
+		}
+	}
 }
 
 // ---- Election Logic ----
@@ -222,154 +251,139 @@ func (rn *RaftNode) resetElectionTimer() {
 }
 
 func (rn *RaftNode) electionLoop() {
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-rn.stopCh:
 			return
-		case <-time.After(50 * time.Millisecond):
-			rn.mu.Lock()
-			timeout := rn.electionTimeout
-			lastContact := rn.lastContact
-			isLeader := rn.Role == Leader
-			rn.mu.Unlock()
-
-			if !isLeader && time.Since(lastContact) >= timeout {
-				rn.startElection()
-			}
+		case <-ticker.C:
+			rn.startElection()
 		}
 	}
 }
 
 func (rn *RaftNode) startElection() {
 	rn.mu.Lock()
-	if rn.Role == Leader {
+	if rn.Role != Follower || rn.storageFailed || time.Since(rn.lastContact) < rn.electionTimeout || rn.stopped() {
 		rn.mu.Unlock()
 		return
 	}
 
 	rn.Role = Candidate
+	rn.LeaderID, rn.LeaderAddr = -1, ""
 	rn.CurrentTerm++
 	rn.VotedFor = rn.ID
 	rn.ElectionsTriggered++
-	rn.resetElectionTimer() // Needs to be under lock
-	term := rn.CurrentTerm
-	lastLogIndex := rn.Log.LastIndex()
-	lastLogTerm := rn.Log.LastTerm()
-
-	log.Printf("[Raft %d] Starting election for term %d", rn.ID, term)
+	rn.resetElectionTimer()
+	if !rn.persist() {
+		rn.mu.Unlock()
+		return
+	}
+	args := RequestVoteArgs{
+		Term: rn.CurrentTerm, CandidateID: rn.ID,
+		LastLogIndex: rn.Log.LastIndex(), LastLogTerm: rn.Log.LastTerm(),
+	}
+	log.Printf("[Raft %d] Starting election for term %d", rn.ID, args.Term)
+	votes := 1
+	majority := (len(rn.Peers)+1)/2 + 1
+	if votes >= majority {
+		rn.becomeLeader()
+		rn.mu.Unlock()
+		return
+	}
 	rn.mu.Unlock()
 
-	votes := 1 // vote for self
-	voteMu := sync.Mutex{}
-	totalNodes := len(rn.Peers) + 1
-	majority := totalNodes/2 + 1
-
-	var wg sync.WaitGroup
+	var requests sync.WaitGroup
 	for _, peer := range rn.Peers {
-		wg.Add(1)
+		requests.Add(1)
 		go func(peer string) {
-			defer wg.Done()
-			args := RequestVoteArgs{
-				Term:         term,
-				CandidateID:  rn.ID,
-				LastLogIndex: lastLogIndex,
-				LastLogTerm:  lastLogTerm,
-			}
+			defer requests.Done()
 			reply, err := rn.sendRequestVote(peer, args)
 			if err != nil {
 				return
 			}
-
 			rn.mu.Lock()
 			defer rn.mu.Unlock()
-
-			if reply.Term > rn.CurrentTerm {
-				rn.stepDown(reply.Term)
+			if rn.storageFailed || rn.stopped() {
 				return
 			}
-
-			if reply.VoteGranted && rn.Role == Candidate && rn.CurrentTerm == term {
-				voteMu.Lock()
+			if reply.Term > rn.CurrentTerm {
+				rn.stepDown(reply.Term)
+				rn.persist()
+				return
+			}
+			if rn.Role == Candidate && rn.CurrentTerm == args.Term && reply.Term == args.Term && reply.VoteGranted {
 				votes++
-				v := votes
-				voteMu.Unlock()
-				if v >= majority {
+				if votes >= majority {
 					rn.becomeLeader()
 				}
 			}
 		}(peer)
 	}
-
-	// Don't block forever — use a timeout
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-	}
+	requests.Wait()
 
 	rn.mu.Lock()
-	if rn.Role == Candidate {
-		// election failed, revert to follower
-		rn.Role = Follower
+	defer rn.mu.Unlock()
+	if rn.Role == Candidate && rn.CurrentTerm == args.Term {
+		rn.loseLeadership()
 		rn.resetElectionTimer()
 	}
-	rn.mu.Unlock()
 }
 
 func (rn *RaftNode) becomeLeader() {
-	// must be called with lock held
-	if rn.Role != Candidate {
-		return
-	}
 	rn.Role = Leader
 	rn.LeaderID = rn.ID
-	log.Printf("[Raft %d] Became leader for term %d", rn.ID, rn.CurrentTerm)
-
-	// Initialize leader state
 	for _, peer := range rn.Peers {
 		rn.NextIndex[peer] = rn.Log.LastIndex() + 1
 		rn.MatchIndex[peer] = 0
 	}
 
-	// Start heartbeat
-	if rn.heartbeatTimer != nil {
-		rn.heartbeatTimer.Stop()
+	// A current-term entry lets the leader commit any prior entries it inherited.
+	rn.Log.Append(LogEntry{Term: rn.CurrentTerm, Index: rn.Log.LastIndex() + 1, Command: json.RawMessage("null")})
+	if rn.persist() {
+		log.Printf("[Raft %d] Became leader for term %d", rn.ID, rn.CurrentTerm)
+		rn.advanceCommitIndex()
+		go rn.replicateToAll()
 	}
-	rn.heartbeatTimer = time.NewTicker(200 * time.Millisecond)
-	go rn.heartbeatLoop()
+}
+
+func (rn *RaftNode) loseLeadership() {
+	rn.Role = Follower
+	rn.LeaderID, rn.LeaderAddr = -1, ""
+	for index, waiter := range rn.waiters {
+		waiter <- ErrCommitUnknown
+		delete(rn.waiters, index)
+	}
 }
 
 func (rn *RaftNode) stepDown(newTerm int) {
-	// must be called with lock held
+	rn.loseLeadership()
 	rn.CurrentTerm = newTerm
-	rn.Role = Follower
 	rn.VotedFor = -1
 	rn.resetElectionTimer()
-	if rn.heartbeatTimer != nil {
-		rn.heartbeatTimer.Stop()
+}
+
+func (rn *RaftNode) stopped() bool {
+	select {
+	case <-rn.stopCh:
+		return true
+	default:
+		return false
 	}
 }
 
-// ---- Heartbeat & Replication ----
-
 func (rn *RaftNode) heartbeatLoop() {
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-rn.stopCh:
 			return
-		case <-rn.heartbeatTimer.C:
-			rn.mu.Lock()
-			if rn.Role != Leader {
-				rn.mu.Unlock()
-				return
+		case <-ticker.C:
+			if rn.IsLeader() {
+				rn.replicateToAll()
 			}
-			rn.mu.Unlock()
-			rn.replicateToAll()
 		}
 	}
 }
@@ -382,105 +396,89 @@ func (rn *RaftNode) replicateToAll() {
 
 func (rn *RaftNode) replicateTo(peer string) {
 	rn.mu.Lock()
-	if rn.Role != Leader {
+	term := rn.CurrentTerm
+	if rn.Role != Leader || rn.replicating[peer] == term {
 		rn.mu.Unlock()
 		return
 	}
+	rn.replicating[peer] = term
 
-	nextIdx := rn.NextIndex[peer]
-	prevLogIndex := nextIdx - 1
-	prevLogTerm := 0
-	if prevLogIndex > 0 {
-		entry := rn.Log.GetEntry(prevLogIndex)
-		if entry != nil {
-			prevLogTerm = entry.Term
-		}
+	next := rn.NextIndex[peer]
+	previousTerm := 0
+	if entry := rn.Log.GetEntry(next - 1); entry != nil {
+		previousTerm = entry.Term
 	}
-
-	entries := rn.Log.GetEntriesFrom(nextIdx)
 	args := AppendEntriesArgs{
-		Term:         rn.CurrentTerm,
-		LeaderID:     rn.ID,
-		LeaderAddr:   rn.SelfAddr,
-		PrevLogIndex: prevLogIndex,
-		PrevLogTerm:  prevLogTerm,
-		Entries:      entries,
-		LeaderCommit: rn.CommitIndex,
+		Term: term, LeaderID: rn.ID, LeaderAddr: rn.SelfAddr,
+		PrevLogIndex: next - 1, PrevLogTerm: previousTerm,
+		Entries: rn.Log.GetEntriesFrom(next), LeaderCommit: rn.CommitIndex,
 	}
 	rn.mu.Unlock()
-
 	reply, err := rn.sendAppendEntries(peer, args)
-	if err != nil {
-		return
-	}
 
 	rn.mu.Lock()
 	defer rn.mu.Unlock()
-
-	if reply.Term > rn.CurrentTerm {
-		rn.stepDown(reply.Term)
+	if rn.replicating[peer] == term {
+		delete(rn.replicating, peer)
+	}
+	if err != nil || rn.stopped() || rn.storageFailed {
 		return
 	}
-
-	if reply.Success {
-		if len(entries) > 0 {
-			rn.NextIndex[peer] = entries[len(entries)-1].Index + 1
-			rn.MatchIndex[peer] = entries[len(entries)-1].Index
-			rn.advanceCommitIndex()
-		}
-	} else {
-		// Decrement nextIndex and retry
-		if rn.NextIndex[peer] > 1 {
-			rn.NextIndex[peer]--
-		}
+	if reply.Term > rn.CurrentTerm {
+		rn.stepDown(reply.Term)
+		rn.persist()
+		return
 	}
+	if rn.Role != Leader || rn.CurrentTerm != term {
+		return
+	}
+	if reply.Success {
+		matched := args.PrevLogIndex + len(args.Entries)
+		rn.MatchIndex[peer] = matched
+		rn.NextIndex[peer] = matched + 1
+		rn.advanceCommitIndex()
+		return
+	}
+	rn.NextIndex[peer] = max(rn.MatchIndex[peer]+1, min(next-1, reply.ConflictIndex))
 }
 
 func (rn *RaftNode) advanceCommitIndex() {
-	// must be called with lock held
-	for n := rn.CommitIndex + 1; n <= rn.Log.LastIndex(); n++ {
-		entry := rn.Log.GetEntry(n)
-		if entry == nil || entry.Term != rn.CurrentTerm {
-			continue
+	for index := rn.Log.LastIndex(); index > rn.CommitIndex; index-- {
+		entry := rn.Log.GetEntry(index)
+		if entry.Term != rn.CurrentTerm {
+			break
 		}
-		// Count replicas
-		replicaCount := 1 // self
+		replicas := 1
 		for _, peer := range rn.Peers {
-			if rn.MatchIndex[peer] >= n {
-				replicaCount++
+			if rn.MatchIndex[peer] >= index {
+				replicas++
 			}
 		}
-		majority := (len(rn.Peers)+1)/2 + 1
-		if replicaCount >= majority {
-			rn.CommitIndex = n
-			rn.EntriesCommitted++
+		if replicas >= (len(rn.Peers)+1)/2+1 {
+			previous := rn.CommitIndex
+			rn.CommitIndex = index
+			if rn.persist() {
+				rn.EntriesCommitted += index - previous
+				rn.applyCommitted()
+			} else {
+				rn.CommitIndex = previous
+			}
+			return
 		}
 	}
-	// Signal apply loop
-	go rn.triggerApply()
 }
 
-func (rn *RaftNode) triggerApply() {
-	rn.mu.Lock()
-	defer rn.mu.Unlock()
+func (rn *RaftNode) applyCommitted() {
 	for rn.LastApplied < rn.CommitIndex {
 		rn.LastApplied++
 		entry := rn.Log.GetEntry(rn.LastApplied)
-		if entry != nil {
-			rn.applyCh <- *entry
+		var err error
+		if rn.applyFunc != nil && string(entry.Command) != "null" {
+			err = rn.applyFunc(*entry)
 		}
-	}
-}
-
-func (rn *RaftNode) applyLoop() {
-	for {
-		select {
-		case <-rn.stopCh:
-			return
-		case entry := <-rn.applyCh:
-			if rn.applyFunc != nil {
-				rn.applyFunc(entry)
-			}
+		if waiter := rn.waiters[entry.Index]; waiter != nil {
+			waiter <- err
+			delete(rn.waiters, entry.Index)
 		}
 	}
 }
@@ -492,25 +490,24 @@ func (rn *RaftNode) HandleRequestVote(args RequestVoteArgs) RequestVoteReply {
 	rn.mu.Lock()
 	defer rn.mu.Unlock()
 
-	reply := RequestVoteReply{Term: rn.CurrentTerm, VoteGranted: false}
-
-	if args.Term < rn.CurrentTerm {
+	reply := RequestVoteReply{Term: rn.CurrentTerm}
+	if args.Term < rn.CurrentTerm || rn.storageFailed || rn.stopped() {
 		return reply
 	}
-
-	if args.Term > rn.CurrentTerm {
+	changed := args.Term > rn.CurrentTerm
+	if changed {
 		rn.stepDown(args.Term)
 	}
-
-	// Check if we can vote for this candidate
 	if (rn.VotedFor == -1 || rn.VotedFor == args.CandidateID) &&
 		rn.isLogUpToDate(args.LastLogIndex, args.LastLogTerm) {
+		changed = changed || rn.VotedFor != args.CandidateID
 		rn.VotedFor = args.CandidateID
 		reply.VoteGranted = true
 		rn.resetElectionTimer()
-		log.Printf("[Raft %d] Voted for %d in term %d", rn.ID, args.CandidateID, rn.CurrentTerm)
 	}
-
+	if changed && !rn.persist() {
+		reply.VoteGranted = false
+	}
 	reply.Term = rn.CurrentTerm
 	return reply
 }
@@ -529,62 +526,76 @@ func (rn *RaftNode) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesRep
 	rn.mu.Lock()
 	defer rn.mu.Unlock()
 
-	reply := AppendEntriesReply{Term: rn.CurrentTerm, Success: false}
-
-	if args.Term < rn.CurrentTerm {
+	reply := AppendEntriesReply{Term: rn.CurrentTerm}
+	if args.Term < rn.CurrentTerm || rn.storageFailed || rn.stopped() {
 		return reply
 	}
-
-	if args.Term >= rn.CurrentTerm {
-		if args.Term > rn.CurrentTerm {
-			rn.stepDown(args.Term)
-		} else if rn.Role == Candidate {
-			rn.Role = Follower
+	if args.Term > rn.CurrentTerm {
+		rn.stepDown(args.Term)
+		reply.Term = rn.CurrentTerm
+		if !rn.persist() {
+			return reply
 		}
-		rn.LeaderID = args.LeaderID
-		// Learn the leader's address from the peer list
-		// The leader sends AppendEntries, so the sender is the leader
-		rn.LeaderAddr = args.LeaderAddr
+	} else if rn.Role != Follower {
+		rn.loseLeadership()
 	}
-
+	rn.LeaderID, rn.LeaderAddr = args.LeaderID, args.LeaderAddr
 	rn.resetElectionTimer()
 
-	// Check log consistency
 	if args.PrevLogIndex > 0 {
 		entry := rn.Log.GetEntry(args.PrevLogIndex)
-		if entry == nil || entry.Term != args.PrevLogTerm {
-			reply.Term = rn.CurrentTerm
+		if entry == nil {
+			reply.ConflictIndex = rn.Log.LastIndex() + 1
+			return reply
+		}
+		if entry.Term != args.PrevLogTerm {
+			reply.ConflictIndex = entry.Index
+			for reply.ConflictIndex > 1 && rn.Log.GetEntry(reply.ConflictIndex-1).Term == entry.Term {
+				reply.ConflictIndex--
+			}
 			return reply
 		}
 	}
 
-	// Append new entries
-	for _, newEntry := range args.Entries {
-		existing := rn.Log.GetEntry(newEntry.Index)
-		if existing != nil {
-			if existing.Term != newEntry.Term {
-				rn.Log.TruncateFrom(newEntry.Index)
-				rn.Log.Append(newEntry)
-			}
-			// same term, already have it
-		} else {
-			rn.Log.Append(newEntry)
+	if args.PrevLogIndex < 0 || (args.PrevLogIndex == 0 && args.PrevLogTerm != 0) {
+		return reply
+	}
+	previousTerm := args.PrevLogTerm
+	for i, entry := range args.Entries {
+		if entry.Index != args.PrevLogIndex+i+1 || !json.Valid(entry.Command) ||
+			entry.Term < max(previousTerm, 1) || entry.Term > args.Term {
+			return reply
 		}
+		previousTerm = entry.Term
 	}
 
-	// Update commit index
-	if args.LeaderCommit > rn.CommitIndex {
-		lastNewIndex := rn.Log.LastIndex()
-		if args.LeaderCommit < lastNewIndex {
-			rn.CommitIndex = args.LeaderCommit
-		} else {
-			rn.CommitIndex = lastNewIndex
+	changed := false
+	for _, entry := range args.Entries {
+		existing := rn.Log.GetEntry(entry.Index)
+		if existing != nil && existing.Term == entry.Term {
+			continue
 		}
-		go rn.triggerApply()
+		if entry.Index <= rn.CommitIndex {
+			return reply
+		}
+		rn.Log.TruncateFrom(entry.Index)
+		rn.Log.Append(entry)
+		changed = true
 	}
 
+	matched := args.PrevLogIndex + len(args.Entries)
+	previousCommit := rn.CommitIndex
+	newCommit := min(args.LeaderCommit, matched)
+	if newCommit > previousCommit {
+		rn.CommitIndex = newCommit
+		changed = true
+	}
+	if changed && !rn.persist() {
+		rn.CommitIndex = previousCommit
+		return reply
+	}
+	rn.applyCommitted()
 	reply.Success = true
-	reply.Term = rn.CurrentTerm
 	return reply
 }
 
@@ -601,6 +612,9 @@ func (rn *RaftNode) sendRequestVote(peer string, args RequestVoteArgs) (*Request
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("Raft RPC returned HTTP %d", resp.StatusCode)
+	}
 
 	var reply RequestVoteReply
 	if err := json.NewDecoder(resp.Body).Decode(&reply); err != nil {
@@ -620,6 +634,9 @@ func (rn *RaftNode) sendAppendEntries(peer string, args AppendEntriesArgs) (*App
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("Raft RPC returned HTTP %d", resp.StatusCode)
+	}
 
 	var reply AppendEntriesReply
 	if err := json.NewDecoder(resp.Body).Decode(&reply); err != nil {

@@ -58,16 +58,24 @@ echo "  Peers: ${PEERS}"
 echo "  Data Dir: ${DATA_DIR}"
 echo "============================================"
 
-# Build if needed
-if [ ! -f "./astrafs" ]; then
-    echo "Building AstraFS..."
-    go build -o astrafs ./cmd/node/main.go
-fi
+# Build from source so an older executable in the checkout cannot be started.
+BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/astrafs-node.XXXXXX")
+NODE_BIN="$BUILD_DIR/astrafs"
+trap 'rm -f "$NODE_BIN"; rmdir "$BUILD_DIR"' EXIT
+go build -o "$NODE_BIN" ./cmd/node
 
-# Start the node
-./astrafs \
-    --id=${NODE_ID} \
-    --host=${HOST} \
-    --port=${PORT} \
-    --peers=${PEERS} \
-    --data-dir=${DATA_DIR}
+"$NODE_BIN" \
+    --id="$NODE_ID" \
+    --host="$HOST" \
+    --port="$PORT" \
+    --peers="$PEERS" \
+    --data-dir="$DATA_DIR" &
+NODE_PID=$!
+
+stop_node() {
+    kill -TERM "$NODE_PID" 2>/dev/null || true
+    wait "$NODE_PID"
+    exit 0
+}
+trap stop_node INT TERM
+wait "$NODE_PID"

@@ -2,6 +2,7 @@ package statemachine
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -16,6 +17,15 @@ const (
 	CmdLockFile   CommandType = "LOCK_FILE"
 	CmdUnlockFile CommandType = "UNLOCK_FILE"
 	CmdTxnUpdate  CommandType = "TXN_UPDATE"
+)
+
+var (
+	ErrFileMissing    = errors.New("file not found")
+	ErrFileLocked     = errors.New("file is locked")
+	ErrNoLock         = errors.New("file is not locked")
+	ErrNotLockOwner   = errors.New("unlock must come from the node that holds this lock")
+	ErrLockChanged    = errors.New("file lock changed; check its current owner before retrying")
+	ErrInvalidCommand = errors.New("invalid metadata command")
 )
 
 // Command is the structure replicated through the Raft log.
@@ -36,8 +46,9 @@ type FileMeta struct {
 
 // LockInfo represents a file lock.
 type LockInfo struct {
-	Owner     int   `json:"owner"` // node ID
-	Timestamp int64 `json:"timestamp"`
+	Owner     int    `json:"owner"` // node ID
+	Timestamp int64  `json:"timestamp"`
+	RequestID string `json:"-"`
 }
 
 // TxnStatus is the status of a transaction.
@@ -59,7 +70,8 @@ type TxnRecord struct {
 
 // PutFilePayload is the payload for a PUT_FILE command.
 type PutFilePayload struct {
-	FileMeta FileMeta `json:"fileMeta"`
+	FileMeta        FileMeta `json:"fileMeta"`
+	RequireExisting bool     `json:"requireExisting,omitempty"`
 }
 
 // DeleteFilePayload is the payload for a DELETE_FILE command.
@@ -72,6 +84,7 @@ type LockFilePayload struct {
 	FileName  string `json:"fileName"`
 	NodeID    int    `json:"nodeId"`
 	Timestamp int64  `json:"timestamp"`
+	RequestID string `json:"requestId,omitempty"`
 }
 
 // TxnUpdatePayload is the payload for TXN_UPDATE commands.
@@ -82,6 +95,8 @@ type TxnUpdatePayload struct {
 // StateMachine is the replicated state machine holding all cluster metadata.
 type StateMachine struct {
 	mu sync.RWMutex
+
+	OnLockChange func(fileName string, owner int, requestID string)
 
 	// File metadata: fileName -> FileMeta
 	Files map[string]*FileMeta
@@ -103,11 +118,10 @@ func NewStateMachine() *StateMachine {
 }
 
 // Apply processes a committed command.
-func (sm *StateMachine) Apply(cmdData json.RawMessage) {
+func (sm *StateMachine) Apply(cmdData json.RawMessage) error {
 	var cmd Command
 	if err := json.Unmarshal(cmdData, &cmd); err != nil {
-		log.Printf("[StateMachine] Failed to unmarshal command: %v", err)
-		return
+		return fmt.Errorf("%w: %v", ErrInvalidCommand, err)
 	}
 
 	sm.mu.Lock()
@@ -117,17 +131,30 @@ func (sm *StateMachine) Apply(cmdData json.RawMessage) {
 	case CmdPutFile:
 		var p PutFilePayload
 		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
-			log.Printf("[StateMachine] Failed to unmarshal PutFile payload: %v", err)
-			return
+			return fmt.Errorf("%w: %v", ErrInvalidCommand, err)
 		}
-		sm.Files[p.FileMeta.FileName] = &p.FileMeta
-		log.Printf("[StateMachine] Stored file metadata: %s (%d chunks)", p.FileMeta.FileName, len(p.FileMeta.ChunkIDs))
+		name := p.FileMeta.FileName
+		if sm.Locks[name] != nil {
+			return ErrFileLocked
+		}
+		if previous := sm.Files[name]; previous != nil {
+			p.FileMeta.CreatedAt = previous.CreatedAt
+		} else if p.RequireExisting {
+			return ErrFileMissing
+		}
+		sm.Files[name] = &p.FileMeta
+		log.Printf("[StateMachine] Stored file metadata: %s (%d chunks)", name, len(p.FileMeta.ChunkIDs))
 
 	case CmdDeleteFile:
 		var p DeleteFilePayload
 		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
-			log.Printf("[StateMachine] Failed to unmarshal DeleteFile payload: %v", err)
-			return
+			return fmt.Errorf("%w: %v", ErrInvalidCommand, err)
+		}
+		if sm.Locks[p.FileName] != nil {
+			return ErrFileLocked
+		}
+		if sm.Files[p.FileName] == nil {
+			return ErrFileMissing
 		}
 		delete(sm.Files, p.FileName)
 		log.Printf("[StateMachine] Deleted file metadata: %s", p.FileName)
@@ -135,33 +162,53 @@ func (sm *StateMachine) Apply(cmdData json.RawMessage) {
 	case CmdLockFile:
 		var p LockFilePayload
 		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
-			log.Printf("[StateMachine] Failed to unmarshal LockFile payload: %v", err)
-			return
+			return fmt.Errorf("%w: %v", ErrInvalidCommand, err)
 		}
-		sm.Locks[p.FileName] = &LockInfo{Owner: p.NodeID, Timestamp: p.Timestamp}
+		if sm.Files[p.FileName] == nil {
+			return ErrFileMissing
+		}
+		if sm.Locks[p.FileName] != nil {
+			return ErrFileLocked
+		}
+		sm.Locks[p.FileName] = &LockInfo{Owner: p.NodeID, Timestamp: p.Timestamp, RequestID: p.RequestID}
+		if sm.OnLockChange != nil {
+			sm.OnLockChange(p.FileName, p.NodeID, p.RequestID)
+		}
 		log.Printf("[StateMachine] Locked file %s by node %d", p.FileName, p.NodeID)
 
 	case CmdUnlockFile:
 		var p LockFilePayload
 		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
-			log.Printf("[StateMachine] Failed to unmarshal UnlockFile payload: %v", err)
-			return
+			return fmt.Errorf("%w: %v", ErrInvalidCommand, err)
+		}
+		info := sm.Locks[p.FileName]
+		if info == nil {
+			return ErrNoLock
+		}
+		if info.Owner != p.NodeID {
+			return ErrNotLockOwner
+		}
+		if info.RequestID != p.RequestID {
+			return ErrLockChanged
 		}
 		delete(sm.Locks, p.FileName)
-		log.Printf("[StateMachine] Unlocked file %s", p.FileName)
+		if sm.OnLockChange != nil {
+			sm.OnLockChange(p.FileName, 0, "")
+		}
+		log.Printf("[StateMachine] Unlocked file %s by node %d", p.FileName, p.NodeID)
 
 	case CmdTxnUpdate:
 		var p TxnUpdatePayload
 		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
-			log.Printf("[StateMachine] Failed to unmarshal TxnUpdate payload: %v", err)
-			return
+			return fmt.Errorf("%w: %v", ErrInvalidCommand, err)
 		}
 		sm.Transactions[p.TxnRecord.TxnID] = &p.TxnRecord
 		log.Printf("[StateMachine] Transaction %s -> %s", p.TxnRecord.TxnID, p.TxnRecord.Status)
 
 	default:
-		log.Printf("[StateMachine] Unknown command type: %s", cmd.Type)
+		return fmt.Errorf("%w: %s", ErrInvalidCommand, cmd.Type)
 	}
+	return nil
 }
 
 // GetFile returns metadata for a file, or nil if not found.

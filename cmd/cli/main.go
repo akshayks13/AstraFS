@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -125,9 +128,13 @@ func printMenu() {
 }
 
 func prompt(label string) string {
+	return strings.TrimSpace(promptLine(label))
+}
+
+func promptLine(label string) string {
 	fmt.Printf("%s: ", label)
 	scanner.Scan()
-	return strings.TrimSpace(scanner.Text())
+	return scanner.Text()
 }
 
 func promptContinue() {
@@ -138,7 +145,7 @@ func promptContinue() {
 // ---- File Operations ----
 
 func doUpload() {
-	filePath := prompt("  File path to upload")
+	filePath := promptLine("  File path to upload")
 	if filePath == "" {
 		fmt.Println(Red + "  No file specified." + Reset)
 		return
@@ -160,14 +167,28 @@ func doUpload() {
 	}
 	defer file.Close()
 
-	// Use pipe for multipart
-	pr, pw := io.Pipe()
-	writer := NewMultipartWriter(pw, filePath, file)
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	form := multipart.NewWriter(writer)
 
-	req, _ := http.NewRequest("POST", baseURL()+"/upload", pr)
-	req.Header.Set("Content-Type", writer.ContentType())
+	req, err := http.NewRequest(http.MethodPost, baseURL()+"/upload", reader)
+	if err != nil {
+		fmt.Printf(Red+"  Error: %v"+Reset+"\n", err)
+		writer.Close()
+		return
+	}
+	req.Header.Set("Content-Type", form.FormDataContentType())
 
-	go writer.Write()
+	go func() {
+		part, err := form.CreateFormFile("file", filepath.Base(filePath))
+		if err == nil {
+			_, err = io.Copy(part, file)
+		}
+		if err == nil {
+			err = form.Close()
+		}
+		writer.CloseWithError(err)
+	}()
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -183,16 +204,16 @@ func doListFiles() {
 }
 
 func doDownload() {
-	fileName := prompt("  Filename to download")
+	fileName := promptLine("  Filename to download")
 	if fileName == "" {
 		return
 	}
-	outputName := prompt("  Save as (Enter for same name)")
+	outputName := promptLine("  Save as (Enter for same name)")
 	if outputName == "" {
 		outputName = fileName
 	}
 
-	resp, err := client.Get(baseURL() + "/download/" + fileName)
+	resp, err := client.Get(baseURL() + "/download/" + url.PathEscape(fileName))
 	if err != nil {
 		fmt.Printf(Red+"  Error: %v"+Reset+"\n", err)
 		return
@@ -205,27 +226,46 @@ func doDownload() {
 		return
 	}
 
-	outFile, err := os.Create(outputName)
+	n, err := saveDownload(outputName, resp.Body, resp.ContentLength)
 	if err != nil {
-		fmt.Printf(Red+"  Error creating file: %v"+Reset+"\n", err)
+		fmt.Printf(Red+"  Download failed: %v"+Reset+"\n", err)
 		return
 	}
-	defer outFile.Close()
-
-	n, _ := io.Copy(outFile, resp.Body)
 	fmt.Printf(Green+"  ✓ Downloaded %s (%d bytes) → %s"+Reset+"\n", fileName, n, outputName)
 }
 
+func saveDownload(path string, body io.Reader, expectedSize int64) (int64, error) {
+	out, err := os.CreateTemp(filepath.Dir(path), ".astrafs-download-*")
+	if err != nil {
+		return 0, err
+	}
+	defer os.Remove(out.Name())
+
+	size, err := io.Copy(out, body)
+	closeErr := out.Close()
+	if err != nil {
+		return size, err
+	}
+	if closeErr != nil {
+		return size, closeErr
+	}
+	if expectedSize >= 0 && size != expectedSize {
+		return size, fmt.Errorf("received %d of %d bytes", size, expectedSize)
+	}
+
+	return size, os.Rename(out.Name(), path)
+}
+
 func doViewFile() {
-	fileName := prompt("  Filename to view")
+	fileName := promptLine("  Filename to view")
 	if fileName == "" {
 		return
 	}
-	fetchAndPrint("/file/" + fileName + "?format=text")
+	fetchAndPrint("/file/" + url.PathEscape(fileName) + "?format=text")
 }
 
 func doEditFile() {
-	fileName := prompt("  Filename to edit")
+	fileName := promptLine("  Filename to edit")
 	if fileName == "" {
 		return
 	}
@@ -238,7 +278,11 @@ func doEditFile() {
 		return
 	}
 
-	req, _ := http.NewRequest("PUT", baseURL()+"/file/"+fileName, strings.NewReader(content))
+	req, err := http.NewRequest(http.MethodPut, baseURL()+"/file/"+url.PathEscape(fileName), strings.NewReader(content))
+	if err != nil {
+		fmt.Printf(Red+"  Error: %v"+Reset+"\n", err)
+		return
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		fmt.Printf(Red+"  Error: %v"+Reset+"\n", err)
@@ -249,15 +293,15 @@ func doEditFile() {
 }
 
 func doFileInfo() {
-	fileName := prompt("  Filename")
+	fileName := promptLine("  Filename")
 	if fileName == "" {
 		return
 	}
-	fetchAndPrint("/file/" + fileName + "/info?format=text")
+	fetchAndPrint("/file/" + url.PathEscape(fileName) + "/info?format=text")
 }
 
 func doDeleteFile() {
-	fileName := prompt("  Filename to delete")
+	fileName := promptLine("  Filename to delete")
 	if fileName == "" {
 		return
 	}
@@ -267,7 +311,11 @@ func doDeleteFile() {
 		return
 	}
 
-	req, _ := http.NewRequest("DELETE", baseURL()+"/delete/"+fileName, nil)
+	req, err := http.NewRequest(http.MethodDelete, baseURL()+"/delete/"+url.PathEscape(fileName), nil)
+	if err != nil {
+		fmt.Printf(Red+"  Error: %v"+Reset+"\n", err)
+		return
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		fmt.Printf(Red+"  Error: %v"+Reset+"\n", err)
@@ -278,11 +326,11 @@ func doDeleteFile() {
 }
 
 func doLockFile() {
-	fileName := prompt("  Filename to lock")
+	fileName := promptLine("  Filename to lock")
 	if fileName == "" {
 		return
 	}
-	resp, err := client.Post(baseURL()+"/lock/"+fileName, "", nil)
+	resp, err := client.Post(baseURL()+"/lock/"+url.PathEscape(fileName), "", nil)
 	if err != nil {
 		fmt.Printf(Red+"  Error: %v"+Reset+"\n", err)
 		return
@@ -292,11 +340,11 @@ func doLockFile() {
 }
 
 func doUnlockFile() {
-	fileName := prompt("  Filename to unlock")
+	fileName := promptLine("  Filename to unlock")
 	if fileName == "" {
 		return
 	}
-	resp, err := client.Post(baseURL()+"/unlock/"+fileName, "", nil)
+	resp, err := client.Post(baseURL()+"/unlock/"+url.PathEscape(fileName), "", nil)
 	if err != nil {
 		fmt.Printf(Red+"  Error: %v"+Reset+"\n", err)
 		return
@@ -371,7 +419,11 @@ func fetchAndPrint(path string) {
 }
 
 func printJSONResponse(body io.Reader) {
-	data, _ := io.ReadAll(body)
+	data, err := io.ReadAll(body)
+	if err != nil {
+		fmt.Printf(Red+"  Response interrupted: %v"+Reset+"\n", err)
+		return
+	}
 	var obj map[string]interface{}
 	if err := json.Unmarshal(data, &obj); err == nil {
 		if success, ok := obj["success"].(bool); ok && success {
@@ -385,47 +437,4 @@ func printJSONResponse(body io.Reader) {
 	} else {
 		fmt.Println(string(data))
 	}
-}
-
-// ---- Multipart Upload Helper ----
-
-// MultipartWriter handles writing multipart form data via a pipe.
-type MultipartWriter struct {
-	pw       *io.PipeWriter
-	filePath string
-	file     *os.File
-	boundary string
-}
-
-func NewMultipartWriter(pw *io.PipeWriter, filePath string, file *os.File) *MultipartWriter {
-	return &MultipartWriter{
-		pw:       pw,
-		filePath: filePath,
-		file:     file,
-		boundary: "----AstraFSBoundary",
-	}
-}
-
-func (m *MultipartWriter) ContentType() string {
-	return "multipart/form-data; boundary=" + m.boundary
-}
-
-func (m *MultipartWriter) Write() {
-	defer m.pw.Close()
-
-	// Extract just the filename from the path
-	fileName := m.filePath
-	parts := strings.Split(fileName, "/")
-	fileName = parts[len(parts)-1]
-
-	// Write multipart header
-	fmt.Fprintf(m.pw, "--%s\r\n", m.boundary)
-	fmt.Fprintf(m.pw, "Content-Disposition: form-data; name=\"file\"; filename=\"%s\"\r\n", fileName)
-	fmt.Fprintf(m.pw, "Content-Type: application/octet-stream\r\n\r\n")
-
-	// Write file content
-	io.Copy(m.pw, m.file)
-
-	// Write closing boundary
-	fmt.Fprintf(m.pw, "\r\n--%s--\r\n", m.boundary)
 }

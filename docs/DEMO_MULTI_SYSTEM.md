@@ -1,207 +1,179 @@
-# AstraFS — Multi-Machine Demo (3 Separate Computers)
+# AstraFS Three-Machine Demo
 
-> Run AstraFS across **3 computers** on the same network.
+Run one node on each of three computers on the same trusted LAN. Each machine listens on port 8001.
 
-![Multi-System Architecture Diagram](./images/multi_system_diagram.png)
+<p align="center">
+  <img src="images/multi_system_diagram.png" alt="Three computers on one LAN, each running an AstraFS node on port 8001" width="820">
+</p>
 
 ## Setup
 
-### Find each machine's IP
+Find the LAN IP on each machine. Replace the sample IPs in the commands with those addresses.
 
 ```bash
-# Mac
+# macOS
 ipconfig getifaddr en0
 
 # Linux
 hostname -I | awk '{print $1}'
 ```
 
-Example IPs (replace with your actual IPs):
-
-| Machine | IP Address |
-|---------|------------|
-| PC 1 | `192.168.1.10` |
-| PC 2 | `192.168.1.20` |
-| PC 3 | `192.168.1.30` |
-
-### Build (on all 3 machines)
+Build on all three computers from the AstraFS repository root using Go 1.24.3 or later.
 
 ```bash
-go build -o astrafs ./cmd/node/main.go
-go build -o astrafs-cli ./cmd/cli/main.go
+go build -o astrafs ./cmd/node
+go build -o astrafs-cli ./cmd/cli
 ```
 
----
+## Start the Cluster
 
-## Start Cluster
+On PC 1, run the following command.
 
-**PC 1:**
 ```bash
 ./astrafs --id=1 --host=192.168.1.10 --port=8001 \
-  --peers=192.168.1.20:8001,192.168.1.30:8001 
+  --peers=192.168.1.20:8001,192.168.1.30:8001
 ```
 
-**PC 2:**
+On PC 2, run the following command.
+
 ```bash
 ./astrafs --id=2 --host=192.168.1.20 --port=8001 \
-  --peers=192.168.1.10:8001,192.168.1.30:8001 
+  --peers=192.168.1.10:8001,192.168.1.30:8001
 ```
 
-**PC 3:**
+On PC 3, run the following command.
+
 ```bash
 ./astrafs --id=3 --host=192.168.1.30 --port=8001 \
-  --peers=192.168.1.10:8001,192.168.1.20:8001 
+  --peers=192.168.1.10:8001,192.168.1.20:8001
 ```
 
-> **Raft Leader Election:** One node becomes leader, others vote for it.
+Wait until one node reports `LEADER` and the other two report the same leader ID.
 
----
+```bash
+curl -fsS 'http://192.168.1.10:8001/status?format=text'
+curl -fsS 'http://192.168.1.20:8001/status?format=text'
+curl -fsS 'http://192.168.1.30:8001/status?format=text'
+```
 
-## Upload & Download
+## Upload and Download
 
-**PC 1** uploads:
+Upload from PC 1’s endpoint, then download from each node. A follower forwards uploads to the leader.
+
 ```bash
 echo "Hello from AstraFS" > /tmp/test.txt
-curl -X POST -F 'file=@/tmp/test.txt' http://192.168.1.10:8001/upload
+curl -fsS -F 'file=@/tmp/test.txt' http://192.168.1.10:8001/upload
+
+curl -fsS http://192.168.1.10:8001/download/test.txt
+curl -fsS http://192.168.1.20:8001/download/test.txt
+curl -fsS http://192.168.1.30:8001/download/test.txt
 ```
 
-**PC 2** and **PC 3** download:
-```bash
-curl http://192.168.1.20:8002/download/test.txt
-curl http://192.168.1.30:8003/download/test.txt
-```
-
-> **Quorum Replication** — File replicated across all 3 machines.
-
----
+If a follower briefly returns HTTP 404 after the upload, retry once it has applied the metadata.
 
 ## Distributed Locking
 
-```bash
-# PC 1 locks the file
-curl -X POST http://192.168.1.10:8001/lock/test.txt
-
-# PC 2 tries — timeout
-curl -X POST http://192.168.1.20:8002/lock/test.txt
-
-# PC 1 edits while locked
-curl -X PUT http://192.168.1.10:8001/file/test.txt \
-  -H "Content-Type: text/plain" -d "Updated while locked"
-
-# PC 1 unlocks
-curl -X POST http://192.168.1.10:8001/unlock/test.txt
-
-# Now PC 2 can lock
-curl -X POST http://192.168.1.20:8002/lock/test.txt
-curl -X POST http://192.168.1.20:8002/unlock/test.txt
-```
-
-> **Ricart-Agrawala** — Only one machine holds the lock at a time.
-
----
-
-## Quorum Under Failure
-
-Stop PC 3 (`Ctrl+C`), then upload from PC 1:
+In a client terminal, acquire a lock through PC 1.
 
 ```bash
-echo "Uploaded with 2 nodes" > /tmp/fault.txt
-curl -X POST -F 'file=@/tmp/fault.txt' http://192.168.1.10:8001/upload
+curl -fsS -X POST http://192.168.1.10:8001/lock/test.txt
 ```
 
-Upload **succeeds**. Metadata only shows PC 1 and PC 2:
+In a second terminal, try to lock the same file through PC 2. This request waits while PC 1 holds the lock.
+
 ```bash
-curl -s http://192.168.1.10:8001/file/fault.txt | python3 -m json.tool
+curl -i -X POST http://192.168.1.20:8001/lock/test.txt
 ```
 
-PC 2 can download:
+Return to the first terminal and unlock through PC 1. If the waiting request has timed out, retry it. After the second terminal reports success, unlock through PC 2.
+
 ```bash
-curl http://192.168.1.20:8002/download/fault.txt
+curl -fsS -X POST http://192.168.1.10:8001/unlock/test.txt
+# Run after the waiting lock request succeeds.
+curl -fsS -X POST http://192.168.1.20:8001/unlock/test.txt
 ```
 
-> **Quorum Under Failure** — Upload works despite 1 machine being down.
+After unlocking, edit the file through any node.
 
----
-
-## Leader Failover
-
-Stop the leader machine (`Ctrl+C`). The remaining node elects a new leader:
-```
-[Raft 2] Became leader for term 2
-```
-
-Verify data is intact:
 ```bash
-curl http://192.168.1.20:8002/files
-curl http://192.168.1.20:8002/download/test.txt
+curl -fsS -X PUT --data 'Updated after unlocking' http://192.168.1.10:8001/file/test.txt
 ```
 
-> **Raft Failover** — Cluster survives leader crash.
+## Quorum with One Node Offline
 
----
+Use `/status` to identify a follower and stop it with Ctrl+C. Use the address of a running node for `NODE` below. The example uses PC 1.
 
-## Rejoin
-
-Restart stopped machine with the same command from "Start Cluster" above.
-
-Verify all 3 have same data:
 ```bash
-curl http://192.168.1.10:8001/files
-curl http://192.168.1.20:8002/files
-curl http://192.168.1.30:8003/files
+NODE=192.168.1.10:8001
+echo "Uploaded with two nodes online" > /tmp/fault.txt
+curl -fsS -F 'file=@/tmp/fault.txt' "http://$NODE/upload"
+curl -fsS "http://$NODE/file/fault.txt/info"
 ```
 
-> **Raft Log Catch-up** — Rejoined node syncs automatically.
+Each chunk’s `locations` should list the two running nodes. If the info request goes to the surviving follower, give it time to apply the upload metadata.
 
----
+## Leader Failover and Rejoin
+
+1. Restart the follower you stopped using its command from [Start the Cluster](#start-the-cluster).
+2. Wait until all three nodes are healthy and list `fault.txt`. The restarted node can retrieve its chunks from a node that has them.
+3. Use `/status` to identify the current leader and stop it with Ctrl+C.
+4. Check `/status` on both surviving nodes until one reports `LEADER`. Set `NODE` to a surviving node and repeat the read.
+
+```bash
+curl -fsS "http://$NODE/files"
+curl -fsS "http://$NODE/download/test.txt"
+```
+
+Restart the stopped leader with the same startup command and data directory. A full cluster restart also preserves committed files if each node keeps its data directory.
 
 ## Deadlock Detection
 
+Wait for all three nodes to report the same leader ID. Create two files and acquire one lock through each of two nodes.
+
 ```bash
-# Upload two files from PC 1
-echo "A" > /tmp/a.txt && echo "B" > /tmp/b.txt
-curl -X POST -F 'file=@/tmp/a.txt' http://192.168.1.10:8001/upload
-curl -X POST -F 'file=@/tmp/b.txt' http://192.168.1.10:8001/upload
-
-# Create circular lock dependency
-curl -X POST http://192.168.1.10:8001/lock/a.txt     # PC 1 locks a.txt
-curl -X POST http://192.168.1.20:8002/lock/b.txt     # PC 2 locks b.txt
-
-# Terminal 1 (Hangs)
-curl -X POST http://192.168.1.10:8001/lock/b.txt     # PC 1 wants b.txt — waits
-
-# Terminal 2 (Hangs, then WFG aborts)
-curl -X POST http://192.168.1.20:8002/lock/a.txt     # PC 2 wants a.txt — deadlock!
-
-# Cleanup (Node 2's request was aborted, so we only need to unlock Node 1's hold on a.txt and Node 2's hold on b.txt)
-curl -X POST http://192.168.1.10:8001/unlock/a.txt
-curl -X POST http://192.168.1.20:8002/unlock/b.txt
+echo A > /tmp/a.txt
+echo B > /tmp/b.txt
+curl -fsS -F 'file=@/tmp/a.txt' http://192.168.1.10:8001/upload
+curl -fsS -F 'file=@/tmp/b.txt' http://192.168.1.10:8001/upload
+curl -fsS -X POST http://192.168.1.10:8001/lock/a.txt
+curl -fsS -X POST http://192.168.1.20:8001/lock/b.txt
 ```
 
-> **Wait-For Graph + DFS** — Deadlock detected and broken automatically.
-
----
-
-## Using the Interactive CLI (Optional)
-
-Instead of using `curl`, you can use the interactive CLI from any machine:
+Run these two requests in separate terminals, starting with the first one. Run the second request before the first request times out.
 
 ```bash
-# Connect to PC 1
+# Terminal 1
+curl -i -X POST http://192.168.1.10:8001/lock/b.txt
+# Terminal 2
+curl -i -X POST http://192.168.1.20:8001/lock/a.txt
+```
+
+The detector aborts Node 2’s pending request because it has the higher ID. Node 2 still holds `b.txt`. Release that lock from a third terminal so Node 1 can acquire it. Once Terminal 1 reports success, release both Node 1 locks.
+
+```bash
+curl -fsS -X POST http://192.168.1.20:8001/unlock/b.txt
+# Run after Terminal 1 reports success.
+curl -fsS -X POST http://192.168.1.10:8001/unlock/b.txt
+curl -fsS -X POST http://192.168.1.10:8001/unlock/a.txt
+```
+
+## Delete
+
+```bash
+curl -fsS -X DELETE http://192.168.1.10:8001/delete/test.txt
+```
+
+## Interactive CLI
+
+```bash
 ./astrafs-cli 192.168.1.10:8001
-
-# Connect to PC 2
-./astrafs-cli 192.168.1.20:8002
+./astrafs-cli 192.168.1.20:8001
 ```
-
-> The CLI connects over the network — you can control Friend 2's node directly from PC 1 just by using their IP!
-
----
 
 ## Troubleshooting
 
-| Problem | Fix |
-|---------|-----|
-| `connection refused` | Allow port in firewall: `sudo ufw allow 8001` (Linux) or System Preferences → Firewall (Mac) |
-| Nodes can't connect | Ensure all machines are on the **same Wi-Fi/LAN** |
-| IP changed | Re-run `ipconfig getifaddr en0` |
+| Symptom | Check |
+|---------|-------|
+| Connection refused | Confirm the server is running and listening on port 8001. Allow inbound TCP 8001 on the demo LAN if the host firewall blocks it. |
+| Nodes cannot reach one another | Confirm each address is reachable from the other computers and appears in their `--peers` lists. |
+| An IP address changed | Find the machine’s LAN IP again and update the startup commands. |

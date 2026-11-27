@@ -9,6 +9,7 @@ astrafs
 data/node*/
 data/chunks/
 data/tmp/
+data/raft-state.json
 /tmp/
 
 # IDE

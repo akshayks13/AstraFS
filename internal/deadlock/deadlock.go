@@ -12,7 +12,7 @@ type WaitForGraph struct {
 	mu sync.Mutex
 
 	// Adjacency list: nodeID -> set of nodeIDs it is waiting for
-	edges map[int]map[int]bool
+	edges map[int]map[int]map[string]time.Time
 
 	// Callback when a deadlock is detected — called with the victim node ID
 	onDeadlock func(victimNodeID int)
@@ -23,31 +23,37 @@ type WaitForGraph struct {
 // NewWaitForGraph creates a new WFG-based deadlock detector.
 func NewWaitForGraph(onDeadlock func(int)) *WaitForGraph {
 	return &WaitForGraph{
-		edges:      make(map[int]map[int]bool),
+		edges:      make(map[int]map[int]map[string]time.Time),
 		onDeadlock: onDeadlock,
 		stopCh:     make(chan struct{}),
 	}
 }
 
 // AddEdge records that `waiter` is waiting for `holder`.
-func (wfg *WaitForGraph) AddEdge(waiter, holder int) {
+func (wfg *WaitForGraph) AddEdge(waiter, holder int, requestID string) {
 	wfg.mu.Lock()
 	defer wfg.mu.Unlock()
 
 	if wfg.edges[waiter] == nil {
-		wfg.edges[waiter] = make(map[int]bool)
+		wfg.edges[waiter] = make(map[int]map[string]time.Time)
 	}
-	wfg.edges[waiter][holder] = true
+	if wfg.edges[waiter][holder] == nil {
+		wfg.edges[waiter][holder] = make(map[string]time.Time)
+	}
+	wfg.edges[waiter][holder][requestID] = time.Now().Add(10 * time.Second)
 	log.Printf("[Deadlock] Edge added: node %d -> node %d", waiter, holder)
 }
 
 // RemoveEdge removes the wait-for edge from `waiter` to `holder`.
-func (wfg *WaitForGraph) RemoveEdge(waiter, holder int) {
+func (wfg *WaitForGraph) RemoveEdge(waiter, holder int, requestID string) {
 	wfg.mu.Lock()
 	defer wfg.mu.Unlock()
 
 	if wfg.edges[waiter] != nil {
-		delete(wfg.edges[waiter], holder)
+		delete(wfg.edges[waiter][holder], requestID)
+		if len(wfg.edges[waiter][holder]) == 0 {
+			delete(wfg.edges[waiter], holder)
+		}
 		if len(wfg.edges[waiter]) == 0 {
 			delete(wfg.edges, waiter)
 		}
@@ -65,7 +71,6 @@ func (wfg *WaitForGraph) RemoveNode(nodeID int) {
 		if len(holders) == 0 {
 			delete(wfg.edges, waiter)
 		}
-		_ = waiter
 	}
 }
 
@@ -74,6 +79,24 @@ func (wfg *WaitForGraph) RemoveNode(nodeID int) {
 func (wfg *WaitForGraph) DetectCycle() []int {
 	wfg.mu.Lock()
 	defer wfg.mu.Unlock()
+
+	// Expire requests whose waiter could not notify this leader when it stopped waiting.
+	now := time.Now()
+	for waiter, holders := range wfg.edges {
+		for holder, requests := range holders {
+			for request, expires := range requests {
+				if !expires.After(now) {
+					delete(requests, request)
+				}
+			}
+			if len(requests) == 0 {
+				delete(holders, holder)
+			}
+		}
+		if len(holders) == 0 {
+			delete(wfg.edges, waiter)
+		}
+	}
 
 	visited := make(map[int]bool)
 	recStack := make(map[int]bool)

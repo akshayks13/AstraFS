@@ -2,10 +2,14 @@ package storage
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+
+	"astrafs/internal/durable"
 )
 
 // ChunkStore manages chunk storage on disk.
@@ -16,13 +20,16 @@ type ChunkStore struct {
 
 // NewChunkStore creates a ChunkStore and ensures directories exist.
 func NewChunkStore(dataDir string, chunkSize int) (*ChunkStore, error) {
+	if chunkSize <= 0 {
+		return nil, fmt.Errorf("chunk size must be positive")
+	}
 	chunksDir := filepath.Join(dataDir, "chunks")
 	tmpDir := filepath.Join(dataDir, "tmp")
 
-	if err := os.MkdirAll(chunksDir, 0755); err != nil {
+	if err := durable.MkdirAll(chunksDir, 0755); err != nil {
 		return nil, fmt.Errorf("create chunks dir: %w", err)
 	}
-	if err := os.MkdirAll(tmpDir, 0755); err != nil {
+	if err := durable.MkdirAll(tmpDir, 0755); err != nil {
 		return nil, fmt.Errorf("create tmp dir: %w", err)
 	}
 
@@ -47,14 +54,16 @@ func (cs *ChunkStore) SplitFile(fileName string, reader io.Reader) ([]ChunkInfo,
 	index := 0
 
 	for {
-		n, err := reader.Read(buf)
+		n, err := io.ReadFull(reader, buf)
 		if n > 0 {
 			data := make([]byte, n)
 			copy(data, buf[:n])
 
-			// Generate chunk ID from hash of fileName + index
-			hash := sha256.Sum256([]byte(fmt.Sprintf("%s-%d", fileName, index)))
-			chunkID := fmt.Sprintf("%x", hash[:8])
+			// Include the bytes so a new version cannot overwrite chunks still in use.
+			hash := sha256.New()
+			fmt.Fprintf(hash, "%s-%d\x00", fileName, index)
+			hash.Write(data)
+			chunkID := hex.EncodeToString(hash.Sum(nil))
 
 			chunks = append(chunks, ChunkInfo{
 				ChunkID: chunkID,
@@ -63,7 +72,7 @@ func (cs *ChunkStore) SplitFile(fileName string, reader io.Reader) ([]ChunkInfo,
 			})
 			index++
 		}
-		if err == io.EOF {
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
 			break
 		}
 		if err != nil {
@@ -74,60 +83,73 @@ func (cs *ChunkStore) SplitFile(fileName string, reader io.Reader) ([]ChunkInfo,
 	return chunks, nil
 }
 
-// StoreChunkTemp writes a chunk to the temporary directory (replication prepare phase).
+// StoreChunkTemp stages a chunk for replication.
 func (cs *ChunkStore) StoreChunkTemp(txnID, chunkID string, data []byte) error {
+	if !validTxnChunk(txnID, chunkID) {
+		return fmt.Errorf("invalid transaction or chunk ID")
+	}
 	dir := filepath.Join(cs.DataDir, "tmp", txnID)
 	if err := os.MkdirAll(dir, 0755); err != nil {
-		return fmt.Errorf("create txn tmp dir: %w", err)
+		return err
 	}
-	path := filepath.Join(dir, chunkID)
-	return os.WriteFile(path, data, 0644)
+	return durable.WriteFile(filepath.Join(dir, chunkID), data, 0644)
 }
 
-// CommitChunk moves a chunk from temporary to permanent storage (replication commit phase).
+// CommitChunk publishes a complete, staged chunk and flushes the destination directory.
 func (cs *ChunkStore) CommitChunk(txnID, chunkID string) error {
-	tmpPath := filepath.Join(cs.DataDir, "tmp", txnID, chunkID)
-	finalPath := filepath.Join(cs.DataDir, "chunks", chunkID)
-
-	// Read from temp and write to final
-	data, err := os.ReadFile(tmpPath)
-	if err != nil {
-		return fmt.Errorf("read temp chunk: %w", err)
+	if !validTxnChunk(txnID, chunkID) {
+		return fmt.Errorf("invalid transaction or chunk ID")
 	}
-	if err := os.WriteFile(finalPath, data, 0644); err != nil {
-		return fmt.Errorf("write final chunk: %w", err)
+	dir := filepath.Join(cs.DataDir, "chunks")
+	tmpDir := filepath.Join(cs.DataDir, "tmp", txnID)
+	finalPath := filepath.Join(dir, chunkID)
+	if err := os.Rename(filepath.Join(tmpDir, chunkID), finalPath); err != nil {
+		// The same immutable chunk may already be present after a successful commit.
+		if !errors.Is(err, os.ErrNotExist) || !cs.HasChunk(chunkID) {
+			return err
+		}
 	}
-
-	// Clean up temp
-	_ = os.Remove(tmpPath)
-	// Try to remove txn dir if empty
-	_ = os.Remove(filepath.Join(cs.DataDir, "tmp", txnID))
-
-	return nil
+	_ = os.Remove(tmpDir)
+	return durable.SyncDir(dir)
 }
 
 // RollbackChunk deletes a temporary chunk (replication abort phase).
 func (cs *ChunkStore) RollbackChunk(txnID, chunkID string) error {
-	tmpPath := filepath.Join(cs.DataDir, "tmp", txnID, chunkID)
-	_ = os.Remove(tmpPath)
-	_ = os.Remove(filepath.Join(cs.DataDir, "tmp", txnID))
-	return nil
+	if !validTxnChunk(txnID, chunkID) {
+		return fmt.Errorf("invalid transaction or chunk ID")
+	}
+	dir := filepath.Join(cs.DataDir, "tmp", txnID)
+	err := os.Remove(filepath.Join(dir, chunkID))
+	_ = os.Remove(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+func validTxnChunk(txnID, chunkID string) bool {
+	return filepath.IsLocal(txnID) && filepath.Base(txnID) == txnID && txnID != "." && validChunkID(chunkID)
+}
+
+func validChunkID(id string) bool {
+	if len(id) != 16 && len(id) != sha256.Size*2 {
+		return false
+	}
+	_, err := hex.DecodeString(id)
+	return err == nil
 }
 
 // GetChunk reads a chunk from permanent storage.
 func (cs *ChunkStore) GetChunk(chunkID string) ([]byte, error) {
+	if !validChunkID(chunkID) {
+		return nil, fmt.Errorf("invalid chunk ID")
+	}
 	path := filepath.Join(cs.DataDir, "chunks", chunkID)
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read chunk %s: %w", chunkID, err)
 	}
 	return data, nil
-}
-
-// DeleteChunk removes a chunk from permanent storage.
-func (cs *ChunkStore) DeleteChunk(chunkID string) error {
-	path := filepath.Join(cs.DataDir, "chunks", chunkID)
-	return os.Remove(path)
 }
 
 // HasChunk checks if a chunk exists in permanent storage.
@@ -140,7 +162,7 @@ func (cs *ChunkStore) HasChunk(chunkID string) bool {
 // StoreChunkDirect stores a chunk directly to permanent storage (skips replication phases).
 func (cs *ChunkStore) StoreChunkDirect(chunkID string, data []byte) error {
 	path := filepath.Join(cs.DataDir, "chunks", chunkID)
-	return os.WriteFile(path, data, 0644)
+	return durable.WriteFile(path, data, 0644)
 }
 
 // ChunkOnDisk represents a chunk stored on this node's disk.
@@ -159,7 +181,7 @@ func (cs *ChunkStore) ListChunks() ([]ChunkOnDisk, error) {
 
 	result := make([]ChunkOnDisk, 0, len(entries))
 	for _, entry := range entries {
-		if entry.IsDir() {
+		if entry.IsDir() || !validChunkID(entry.Name()) {
 			continue
 		}
 		info, err := entry.Info()

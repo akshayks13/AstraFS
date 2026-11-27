@@ -43,19 +43,17 @@ func main() {
 		log.Fatalf("Failed to initialize storage: %v", err)
 	}
 
-	// Initialize state machine
-	sm := statemachine.NewStateMachine()
-
-	// Initialize Raft with callback to apply committed entries to state machine
-	raftNode := raft.NewRaftNode(cfg.ID, cfg.Peers, cfg.AdvertiseAddr(), func(entry raft.LogEntry) {
-		sm.Apply(entry.Command)
-	})
-
-	// Initialize replication coordinator
-	txnCoord := transaction.NewCoordinator()
-
-	// Initialize Ricart-Agrawala lock coordinator
+	// Restore committed metadata and lock ownership before serving requests.
 	lockCoord := lockpkg.NewCoordinator(cfg.ID, cfg.Peers)
+	sm := statemachine.NewStateMachine()
+	sm.OnLockChange = lockCoord.ObserveLock
+	raftNode, err := raft.NewRaftNode(cfg.ID, cfg.Peers, cfg.AdvertiseAddr(), cfg.DataDir, func(entry raft.LogEntry) error {
+		return sm.Apply(entry.Command)
+	})
+	if err != nil {
+		log.Fatalf("Failed to initialize Raft: %v", err)
+	}
+	txnCoord := transaction.NewCoordinator()
 	lockCoord.GetLeader = func() string {
 		if raftNode.IsLeader() {
 			return cfg.AdvertiseAddr()
@@ -68,6 +66,9 @@ func main() {
 
 	// Initialize deadlock detector (leader runs periodic detection)
 	deadlockDetector := deadlock.NewWaitForGraph(func(victimNodeID int) {
+		if !raftNode.IsLeader() {
+			return
+		}
 		log.Printf("[Main] Deadlock victim: node %d — broadcasting abort signal", victimNodeID)
 
 		client := &http.Client{Timeout: 2 * time.Second}

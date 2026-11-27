@@ -3,6 +3,8 @@ package config
 import (
 	"flag"
 	"fmt"
+	"net"
+	"strconv"
 	"strings"
 )
 
@@ -29,32 +31,43 @@ func Parse() (*NodeConfig, error) {
 
 	flag.Parse()
 
-	if *id == 0 {
+	if *id <= 0 {
 		return nil, fmt.Errorf("--id is required and must be > 0")
 	}
 
-	var peerList []string
-	if *peers != "" {
-		peerList = strings.Split(*peers, ",")
-		for i, p := range peerList {
-			peerList[i] = strings.TrimSpace(p)
-		}
+	if *port < 1 || *port > 65535 || *chunkSize <= 0 || *replicationFactor <= 0 {
+		return nil, fmt.Errorf("provide a valid port and positive chunk size and replication factor")
 	}
-
-	return &NodeConfig{
+	cfg := &NodeConfig{
 		ID:                *id,
 		Host:              *host,
 		Port:              *port,
-		Peers:             peerList,
 		DataDir:           *dataDir,
 		ChunkSize:         *chunkSize,
 		ReplicationFactor: *replicationFactor,
-	}, nil
+	}
+	seen := map[string]bool{cfg.AdvertiseAddr(): true}
+	if *peers != "" {
+		for _, value := range strings.Split(*peers, ",") {
+			host, port, err := net.SplitHostPort(strings.TrimSpace(value))
+			n, numberErr := strconv.Atoi(port)
+			if err != nil || host == "" || numberErr != nil || n < 1 || n > 65535 {
+				return nil, fmt.Errorf("invalid peer address %q", value)
+			}
+			peer := net.JoinHostPort(strings.ToLower(host), strconv.Itoa(n))
+			if seen[peer] {
+				return nil, fmt.Errorf("duplicate or local peer address %q", value)
+			}
+			seen[peer] = true
+			cfg.Peers = append(cfg.Peers, peer)
+		}
+	}
+	return cfg, nil
 }
 
 // ListenAddr returns the address to bind the HTTP server to.
 func (c *NodeConfig) ListenAddr() string {
-	return fmt.Sprintf("%s:%d", c.Host, c.Port)
+	return net.JoinHostPort(c.Host, strconv.Itoa(c.Port))
 }
 
 // AdvertiseAddr returns the address this node advertises to peers.
@@ -64,5 +77,5 @@ func (c *NodeConfig) AdvertiseAddr() string {
 	if host == "0.0.0.0" || host == "" {
 		host = "localhost"
 	}
-	return fmt.Sprintf("%s:%d", host, c.Port)
+	return net.JoinHostPort(strings.ToLower(host), strconv.Itoa(c.Port))
 }
